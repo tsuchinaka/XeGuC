@@ -8,6 +8,15 @@ XeGuC is a [Lilu](https://github.com/acidanthera/Lilu) plugin that makes the fir
 
 > **Warning:** XeGuC patches `AppleIntelTGLGraphics` at fixed offsets, each checked byte for byte first. It was tested on **one machine**: i5-13450HX (UHD 0xA78B), **macOS 26.7.3 (25G342)**, WhateverXe Graphics 0.4.6 (`AppleIntelTGLGraphics` 16.0.32). If a site does not match, the driver is left in firmware mode without a usable GuC and panics at boot. Keep a rescue USB at hand. To go back, add `-disablegfxfirmware` to the boot-args.
 
+## Fork status — tsuchinaka (2026-12-13)
+
+Hardened for Tiger Lake-U G4 (`8086:9A78`) on the HP 240 G8 (Tahoe 26.7.3, scheduler 3):
+
+- Bounded ring scanners and recovery paths; submit-watchdog heartbeat fix.
+- Live sysctls: SLPC min/max (`debug.g15g70slpc_*_mhz`), actual GT MHz from `RPSTAT1` (`debug.g15g70gt_act_mhz`), and `PG_ENABLE` control (`debug.g15pg`; boot-arg `-xeguc-pg` persists the G4 mask `0x1E` — render power-gating stays off).
+- Read-only MOCS/PAT snapshot (`G15Guc70Mocs`, 120 words incl. `GEN12_PAT_INDEX 0..7`) used to verify donor PAT/MOCS programming against the Linux baseline — confirmed the #321 pattern (PAT `[3,0,3,3,3,3,3,3]`) on 9A78.
+- Deployed via OpenCore with firmware `70.49.5`; CPU tests pass (`test_e7_recovery_policy`, `test_v8h_fast`).
+
 ## Schedulers
 
 Apple's driver has two firmware schedulers. XeGuC runs both on GuC 70.

@@ -8,6 +8,15 @@ O XeGuC é um plugin do [Lilu](https://github.com/acidanthera/Lilu) que faz o ca
 
 > **Aviso:** o XeGuC altera o `AppleIntelTGLGraphics` em endereços fixos, cada um conferido byte a byte antes. Foi testado em **uma máquina**: i5-13450HX (UHD 0xA78B), **macOS 26.7.3 (25G342)**, WhateverXe Graphics 0.4.6 (`AppleIntelTGLGraphics` 16.0.32). Se um ponto não bater, o driver fica no modo firmware sem um GuC utilizável e dá panic no boot. Tenha um pendrive de resgate. Para voltar, ponha `-disablegfxfirmware` nos boot-args.
 
+## Status do fork — tsuchinaka (2026-12-13)
+
+Reforçado para o Tiger Lake-U G4 (`8086:9A78`) no HP 240 G8 (Tahoe 26.7.3, escalonador 3):
+
+- Leitores de anel e caminhos de recuperação limitados; correção do heartbeat do watchdog de submissão.
+- Sysctls ao vivo: SLPC min/max (`debug.g15g70slpc_*_mhz`), MHz real do GT via `RPSTAT1` (`debug.g15g70gt_act_mhz`) e controle do `PG_ENABLE` (`debug.g15pg`; o boot-arg `-xeguc-pg` persiste a máscara `0x1E` no G4 — o power gating de render fica desligado).
+- Snapshot somente-leitura de MOCS/PAT (`G15Guc70Mocs`, 120 palavras, incluindo `GEN12_PAT_INDEX 0..7`) usado para conferir a programação PAT/MOCS do doador contra a baseline do Linux — confirmou o padrão do #321 (PAT `[3,0,3,3,3,3,3,3]`) no 9A78.
+- Implantado via OpenCore com firmware `70.49.5`; testes de CPU aprovados (`test_e7_recovery_policy`, `test_v8h_fast`).
+
 ## Escalonadores
 
 O driver da Apple tem dois escalonadores por firmware. O XeGuC roda os dois sobre o GuC 70.
