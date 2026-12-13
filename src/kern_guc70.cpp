@@ -1638,7 +1638,7 @@ SYSCTL_PROC(_debug,OID_AUTO,g15g70arb_info,CTLTYPE_STRING|CTLFLAG_RD|CTLFLAG_LOC
 // 4096 envios (perdas contadas); tambem vai no regset do ADS (o GuC devolve depois de reset de motor).
 // -wex-g15-guc70-nopsmi desliga. debug.g15g70psmi_info = on/aplicado/conferido/perdido/ultimo valor lido.
 static int g15PsmiOn=-1; static bool g15PsmiOk {}; static uint32_t g15PsmiN[5] {};
-static uint32_t g15Mocs[112] {}; static uint32_t g15MocsN {}; static bool g15MocsPub {};   // v8h18
+static uint32_t g15Mocs[120] {}; static uint32_t g15MocsN {}; static bool g15MocsPub {};   // v8h18 (+PAT 0..7 indices 112..119)
 static int g15EngOn=-1; static uint32_t g15EngRb[9] {};   // v8h19: 0-3 RING_MODE lido, 4-7 HWSTAM lido (RCS BCS VCS VECS), 8 aplicacoes
 static int g15GsyOn=-1; static uint32_t g15GsyG[3] {};   // v8h22
 static void g15PsmiApply(bool check) {
@@ -1681,6 +1681,7 @@ static void g15PsmiApply(bool check) {
   static const uint32_t eb[4] {0x2000,0x22000,0x1C0000,0x1C8000};
   for(int i=0;i<4;++i){g15Mocs[96+i]=r(eb[i]+0xC4);g15Mocs[100+i]=r(eb[i]+0x98);g15Mocs[104+i]=r(eb[i]+0x29C);}  // CMD_CCTL, HWSTAM, RING_MODE
   g15Mocs[108]=r(0x4030); g15Mocs[109]=r(0xD84); g15Mocs[110]=r(0x2050); g15Mocs[111]=r(0x9800);
+  for(int i=0;i<8;++i)g15Mocs[112+i]=r(0x4800+4*i);   // GEN12_PAT_INDEX 0..7, #321 probe (read-only)
   g15MocsN=1;
  }
  for(auto f:fwr)w(f,0x20000000);
