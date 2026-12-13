@@ -470,6 +470,9 @@ static int g15SlpcOn=-1;
 static bool g15Slpc() {if(g15SlpcOn<0)g15SlpcOn=xgArg("-wex-g15-guc70-slpc")?1:0;return g15SlpcOn;}
 static volatile uint32_t *g15SlpcVa {}; static uint32_t g15SlpcG {};
 static uint32_t g15SlpcSt[16] {};
+static int32_t g15SlpcMinReq = -1;
+static int32_t g15SlpcMaxReq = -1;
+static IOLock *g15E4Lock {};
 // GuCRC (04/12, docs/GUC70-SLPC.md "Passo seguinte"): -wex-g15-guc70-gucrc (so junto com -wex-g15-guc70-slpc) passa a
 // entrada no RC6 ao firmware, como o Windows (RC_CONTROL 0x00040000) e o i915 (intel_guc_rc_is_wanted = Gen12 + SLPC;
 // gen11_rc6_enable sem HW_ENABLE b31 nem EI_MODE b27 com GuCRC). Depois do SLPC: RC_CONTROL 0xA090 &= ~(b31|b27) e
@@ -488,7 +491,13 @@ static uint32_t g15GucRcSt[8] {};
 // 04/12 B3/B4: com 0x7FFFF (render tambem) 1 ENGINE_FAILURE no RCS em 30 min (recuperado); com 0x7FFFE (render sempre
 // ligado) 0 em 30 min e a GT a 1450 do mesmo jeito (o teto vinha do PG de media/VDBOX). -wex-g15-pg grava 0x7FFFE.
 static int g15PgWant=-2; static uint32_t g15PgSt[5] {};
-static int g15PgGet() {if(g15PgWant==-2)g15PgWant=xgArg("-wex-g15-pg")?0x7FFFE:-1;return g15PgWant;}
+static int g15PgGet() {
+ if(g15PgWant==-2) {
+  // TGL-U G4 (1 VCS) must not write Alder Lake's 8-VCS 0x7FFFE mask to 0xA210 by default.
+  g15PgWant=(checkKernelArgument("-xeguc-pg") && !checkKernelArgument("-xeguc-nopg"))?0x1E:-1;
+ }
+ return g15PgWant;
+}
 static int g15PgSysctl SYSCTL_HANDLER_ARGS {
  (void)arg1;(void)arg2; int v=g15PgGet(); const int e=sysctl_handle_int(oidp,&v,0,req);
  if(e || !req->newptr)return e;
@@ -535,9 +544,24 @@ static void g15SlpcStart(volatile uint8_t *m) {
  const uint32_t caps=r(0x145998), lo=(caps>>16)&255, hi=caps&255;
  if(lo && lo<=hi && hi<=85) {
   s[8]=hi*50; s[9]=lo*50;
-  s[4]=g15SlpcEvent(6,7,s[8]);                                        // GLOBAL_MAX_GT_UNSLICE_FREQ_MHZ = RP0
-  s[5]=g15SlpcEvent(6,28,1);                                          // IGNORE_EFFICIENT_FREQUENCY
-  s[6]=g15SlpcEvent(6,6,s[9]);                                        // GLOBAL_MIN_GT_UNSLICE_FREQ_MHZ = RPn
+  if(g15SlpcMinReq<0) {
+   uint32_t arg=0;
+   if(PE_parse_boot_argn("xeguc-slpc-min",&arg,sizeof(arg)) && arg>=s[9] && arg<=s[8]) g15SlpcMinReq=static_cast<int32_t>(arg);
+   else if(checkKernelArgument("-wex-pmg4") && s[8]>=650) g15SlpcMinReq=650;
+   else g15SlpcMinReq=static_cast<int32_t>(s[8]>=350?350:s[9]);
+  }
+  if(g15SlpcMaxReq<0) g15SlpcMaxReq=static_cast<int32_t>(s[8]);
+  uint32_t maxMhz=static_cast<uint32_t>(g15SlpcMaxReq);
+  if(maxMhz<s[9]) maxMhz=s[9];
+  if(maxMhz>s[8]) maxMhz=s[8];
+  uint32_t minMhz=static_cast<uint32_t>(g15SlpcMinReq);
+  if(minMhz<s[9]) minMhz=s[9];
+  if(minMhz>maxMhz) minMhz=maxMhz;
+  g15SlpcMinReq=static_cast<int32_t>(minMhz);
+  g15SlpcMaxReq=static_cast<int32_t>(maxMhz);
+  s[4]=g15SlpcEvent(6,7,maxMhz);                                       // GLOBAL_MAX_GT_UNSLICE_FREQ_MHZ
+  s[5]=g15SlpcEvent(6,28,1);                                           // IGNORE_EFFICIENT_FREQUENCY
+  s[6]=g15SlpcEvent(6,6,minMhz);                                       // GLOBAL_MIN_GT_UNSLICE_FREQ_MHZ
  } else ++s[7];
  if((g15SlpcEvent(5,g15SlpcG,0)>>28)==0xF) {                          // QUERY_TASK_STATE (uma vez)
   g15SlpcFlush(); s[10]=p[32]; s[11]=p[33];
@@ -577,6 +601,55 @@ static int g15SlpcSysctl SYSCTL_HANDLER_ARGS {
  return sysctl_handle_string(oidp,t,0,req);
 }
 SYSCTL_PROC(_debug,OID_AUTO,g15g70slpc_info,CTLTYPE_STRING|CTLFLAG_RD|CTLFLAG_LOCKED,nullptr,0,g15SlpcSysctl,"A","");
+static int g15SlpcApplyLimits(int32_t reqMin,int32_t reqMax) {
+ auto &s=g15SlpcSt;
+ if(!g15Slpc() || s[1]!=3 || !s[8] || !s[9] || !g15SlpcVa || !g15SlpcG) return ENODEV;
+ if(g15E7Dead || !g15E4Lock) return EBUSY;
+ uint32_t maxMhz=reqMax<=0?s[8]:static_cast<uint32_t>(reqMax);
+ if(maxMhz<s[9]) maxMhz=s[9];
+ if(maxMhz>s[8]) maxMhz=s[8];
+ uint32_t minMhz=reqMin<=0?s[9]:static_cast<uint32_t>(reqMin);
+ if(minMhz<s[9]) minMhz=s[9];
+ if(minMhz>maxMhz) minMhz=maxMhz;
+ IOLockLock(g15E4Lock);
+ if(g15E7Dead){IOLockUnlock(g15E4Lock);return EBUSY;}
+ s[4]=g15SlpcEvent(6,7,maxMhz);
+ s[6]=g15SlpcEvent(6,6,minMhz);
+ if((g15SlpcEvent(5,g15SlpcG,0)>>28)==0xF){g15SlpcFlush();s[10]=g15SlpcVa[32];s[11]=g15SlpcVa[33];}
+ g15SlpcMinReq=static_cast<int32_t>(minMhz);
+ g15SlpcMaxReq=static_cast<int32_t>(maxMhz);
+ IOLockUnlock(g15E4Lock);
+ return ((s[4]>>28)==0xF && (s[6]>>28)==0xF)?0:EIO;
+}
+static int g15SlpcMinSysctl SYSCTL_HANDLER_ARGS {
+ (void)arg1;(void)arg2;
+ int32_t v=g15SlpcMinReq>0?g15SlpcMinReq:static_cast<int32_t>(g15SlpcSt[9]);
+ int err=sysctl_handle_int(oidp,&v,0,req);
+ if(err || !req->newptr) return err;
+ return g15SlpcApplyLimits(v,g15SlpcMaxReq>0?g15SlpcMaxReq:static_cast<int32_t>(g15SlpcSt[8]));
+}
+static int g15SlpcMaxSysctl SYSCTL_HANDLER_ARGS {
+ (void)arg1;(void)arg2;
+ int32_t v=g15SlpcMaxReq>0?g15SlpcMaxReq:static_cast<int32_t>(g15SlpcSt[8]);
+ int err=sysctl_handle_int(oidp,&v,0,req);
+ if(err || !req->newptr) return err;
+ return g15SlpcApplyLimits(g15SlpcMinReq>0?g15SlpcMinReq:static_cast<int32_t>(g15SlpcSt[9]),v);
+}
+SYSCTL_PROC(_debug,OID_AUTO,g15g70slpc_min_mhz,CTLTYPE_INT|CTLFLAG_RW|CTLFLAG_ANYBODY|CTLFLAG_LOCKED,nullptr,0,g15SlpcMinSysctl,"I","");
+SYSCTL_PROC(_debug,OID_AUTO,g15g70slpc_max_mhz,CTLTYPE_INT|CTLFLAG_RW|CTLFLAG_ANYBODY|CTLFLAG_LOCKED,nullptr,0,g15SlpcMaxSysctl,"I","");
+static int g15GtActMhzSysctl SYSCTL_HANDLER_ARGS {
+ (void)arg1;(void)arg2;
+ int32_t mhz=0;
+ if(g15HangMmio) {
+  const uint32_t rpstat1=*reinterpret_cast<volatile uint32_t *>(g15HangMmio+0x1381B4);
+  if(rpstat1!=UINT32_MAX) {
+   const uint32_t dec=((rpstat1>>11)&0x1FFU)*50U/3U;
+   if(dec>=50U && dec<=2000U) mhz=static_cast<int32_t>(dec);
+  }
+ }
+ return sysctl_handle_int(oidp,&mhz,0,req);
+}
+SYSCTL_PROC(_debug,OID_AUTO,g15g70gt_act_mhz,CTLTYPE_INT|CTLFLAG_RD|CTLFLAG_LOCKED,nullptr,0,g15GtActMhzSysctl,"I","");
 // Etapa 8b: registro por CAT error (G15Guc70Cat = 8 entradas de 20 dw, a mais nova em k%8; dw 0 do bloco extra = total).
 // No G2H (so MMIO): 0 id GuC, 1 RING_FAULT 0xCEC4 (b0 valido, b2:1 tipo 0 PTE/1 PDE/2 PDP/3 PML4, b10:3 fonte, b14:12
 // classe), 2 FAULT_TLB_DATA0 0xCEB8 (VA>>12), 3 DATA1 0xCEBC (b3:0 VA 47:44, b4 GGTT), 4 ACTHD, 5 ACTHD_UDW, 6 BBADDR,
@@ -873,7 +946,7 @@ static uint32_t g15Ct70Send(const uint32_t *a,uint32_t n,uint32_t *resp,uint32_t
  us=0;
  if(fence>=0x10000)return 1;
  uint32_t rn=0;
- for(;us<1000000;us+=10){if(g15Ct70Recv(fence,resp,rn))return resp[0];IODelay(10);}
+ for(;us<250000;us+=10){if(g15Ct70Recv(fence,resp,rn))return resp[0];IODelay(10);}
  return 2;
 }
 static bool g15E8ReloadBegin(uint32_t k);
@@ -967,7 +1040,7 @@ struct G15E4Ctx {uint64_t hc; uint32_t lrc; uint16_t id; uint8_t cls, st; volati
 static constexpr uint32_t g15E4TabN=8192, g15E4IdN=4096;
 static G15E4Ctx g15E4Tab[g15E4TabN] {};
 static uint64_t g15E4Ids[g15E4IdN/64] {};
-static IOLock *g15E4Lock {};
+// g15E4Lock declared above for SLPC live sysctl synchronization
 static bool g15Guc70E4 {}, g15E5Req {};
 static void (*g15E4InvTlb)(void *) {};
 // 0 submits, 1 registros, 2 ligados, 3 sched, 4 frees, 5 desregistros, 6 lrca trocada, 7 ativos, 8 max ativos,
@@ -1031,7 +1104,7 @@ static G15E4Ctx *g15E4Insert(uint64_t hc) {
 }
 static void g15E4Erase(G15E4Ctx *e) {   // sondagem linear sem lapide (desloca para tras)
  uint32_t i=static_cast<uint32_t>(e-g15E4Tab), j=i;
- for(;;) {
+ for(uint32_t steps=0;steps<g15E4TabN;++steps) {
   j=(j+1)&(g15E4TabN-1);
   if(!g15E4Tab[j].st)break;
   const uint32_t k=g15E4Home(g15E4Tab[j].hc);
@@ -1241,12 +1314,12 @@ static void g15SynSwFix(const G15E4Ctx *e,uint32_t from,uint32_t to) {
  uint32_t pp=from&(sz-1); const uint32_t end=to&(sz-1); uint32_t rem=(end+sz-pp)&(sz-1);
  if(!rem)return; ++g15SynSwN[3];
  auto at=[&](uint32_t j)->volatile uint32_t &{return rg[((pp+4*j)&(sz-1))/4];};
- while(rem) {
+ for(uint32_t guard=0;rem && guard<sz/4;++guard) {
   const uint32_t d=at(0), ty=d>>29; uint32_t len=0, op=0xFF;
   if(ty==0){op=(d>>23)&0x3F; len=op<0x10?1:(d&0xFF)+2;}
   else if(ty==2 || ty==3)len=(d&0xFF)+2;
   else break;
-  if(len*4>rem)break;
+  if(!len || len*4>rem)break;
   if(ty==0 && op==0x22 && len>=3) {
    for(uint32_t k=1;k+1<len;k+=2) {
     if((at(k)&0x7FFFFC)!=0x2244)continue;
@@ -1274,12 +1347,12 @@ static void g15PselFix(const G15E4Ctx *e,uint32_t from,uint32_t to) {
  if(!rem)return; ++g15PselN[0];
  auto at=[&](uint32_t j)->volatile uint32_t &{return rg[((pp+4*j)&(sz-1))/4];};
  bool afterBb=false;
- while(rem) {
+ for(uint32_t guard=0;rem && guard<sz/4;++guard) {
   const uint32_t d=at(0), ty=d>>29; uint32_t len=0, op=0xFF;
   if(ty==0){op=(d>>23)&0x3F; len=op<0x10?1:(d&0xFF)+2;}
   else if(ty==2 || ty==3)len=(d&0xFF)+2;
   else break;
-  if(len*4>rem)break;
+  if(!len || len*4>rem)break;
   if(ty==0 && op==0x31 && (d&0x100) && !(d&(1U<<22)))afterBb=true;   // BB_START PPGTT de 1o nivel (o batch do app)
   else if(afterBb && d==0){}   // MI_NOOP de alinhamento entre o BB_START e o SRM (anel: BB_START em 0x84, SRM em 0x94)
   else if(afterBb) {
@@ -1309,12 +1382,12 @@ static void g15ArbFix(const G15E4Ctx *e,uint32_t from,uint32_t to) {
  if(!rem)return; ++g15ArbN[0];
  auto at=[&](uint32_t j)->volatile uint32_t &{return rg[((pp+4*j)&(sz-1))/4];};
  bool afterBb=false, first=true, any=false;
- while(rem) {
+ for(uint32_t guard=0;rem && guard<sz/4;++guard) {
   const uint32_t d=at(0), ty=d>>29; uint32_t len=0, op=0xFF;
   if(ty==0){op=(d>>23)&0x3F; len=op<0x10?1:(d&0xFF)+2;}
   else if(ty==2 || ty==3)len=(d&0xFF)+2;
   else break;
-  if(len*4>rem)break;
+  if(!len || len*4>rem)break;
   if(d==0 && (first || afterBb)) {
    at(0)=0x04000001U; g15Clf(&at(0)); __asm__ volatile("mfence":::"memory");
    ++g15ArbN[first?1:2]; any=true; afterBb=false;
@@ -1405,19 +1478,21 @@ static void g15SbaBatch(uint64_t pml4,uint64_t va) {
  mp->release(); md->release();
 }
 static void g15SbaFix(const G15E4Ctx *e,uint32_t from,uint32_t to) {
- if(g15SbaOn<0)g15SbaOn=checkKernelArgument("-wex-g15-guc70-nosbawa")?0:1;
+ // Opt-in on TGL-U G4: running 5x IOMemoryDescriptor::createMappingInTask() per RCS submit under IntelAccelerator
+ // mutex thrashes kernel_task VM maps and stalled WindowServer for 120s while rewriting 0/40,739 batches on TGL-U.
+ if(g15SbaOn<0)g15SbaOn=(checkKernelArgument("-xeguc-sbawa") && !checkKernelArgument("-wex-g15-guc70-nosbawa"))?1:0;
  if(!g15SbaOn || e->cls!=0 || !e->cpu)return;
  uint32_t sz=0; auto rg=g15E7Ring(e,sz); if(!rg || sz<0x1000 || (sz&(sz-1)))return;
  uint32_t pp=from&(sz-1); const uint32_t end=to&(sz-1); uint32_t rem=(end+sz-pp)&(sz-1);
  if(!rem)return;
  auto at=[&](uint32_t j)->volatile uint32_t &{return rg[((pp+4*j)&(sz-1))/4];};
  uint64_t pml4=0;
- while(rem) {
+ for(uint32_t guard=0;rem && guard<sz/4;++guard) {
   const uint32_t d=at(0), ty=d>>29; uint32_t len=0, op=0xFF;
   if(ty==0){op=(d>>23)&0x3F; len=op<0x10?1:(d&0xFF)+2;}
   else if(ty==2 || ty==3)len=(d&0xFF)+2;
   else break;
-  if(len*4>rem)break;
+  if(!len || len*4>rem)break;
   if(ty==0 && op==0x31 && (d&0x100) && !(d&(1U<<22)) && len==3) {
    if(!pml4) {
     uint32_t ql=0,qh=0; auto im=e->cpu+0x1000/4;
@@ -5416,7 +5491,9 @@ void xegucRegSysctls() {
 	static bool done = false; if (done) return; done = true;
 	sysctl_register_oid(&sysctl__debug_g15ocmbox); sysctl_register_oid(&sysctl__debug_g15ocmbox_info);
 	sysctl_register_oid(&sysctl__debug_g15msr_info); sysctl_register_oid(&sysctl__debug_g15pg); sysctl_register_oid(&sysctl__debug_g15pg_info);
-	sysctl_register_oid(&sysctl__debug_g15g70slpc_info); sysctl_register_oid(&sysctl__debug_g15g70synsw);
+	sysctl_register_oid(&sysctl__debug_g15g70slpc_info); sysctl_register_oid(&sysctl__debug_g15g70slpc_min_mhz);
+	sysctl_register_oid(&sysctl__debug_g15g70slpc_max_mhz); sysctl_register_oid(&sysctl__debug_g15g70gt_act_mhz);
+	sysctl_register_oid(&sysctl__debug_g15g70synsw);
 	sysctl_register_oid(&sysctl__debug_g15g70synsw_info); sysctl_register_oid(&sysctl__debug_g15g70arb_info);
 	sysctl_register_oid(&sysctl__debug_g15g70inh_info); sysctl_register_oid(&sysctl__debug_g15g70sba_info);
 	sysctl_register_oid(&sysctl__debug_g15g70sba_dump); sysctl_register_oid(&sysctl__debug_g15g70fin_info);
