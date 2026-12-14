@@ -2965,7 +2965,7 @@ static uint64_t g15E7FwG {};
 // Estagios publicados em G15HucAuth: 1 sem blob, 2 CSS invalido, 3 sem accel/SMB,
 // 4 alloc, 5 forcewake, 6 DMA timeout, 7 auth H2G falhou, 8 auth sem verificacao,
 // 9 autenticado (bit 0 de GEN11_HUC_KERNEL_LOAD_INFO 0xC1DC).
-static uint32_t g15HucSt[8] {};
+static uint32_t g15HucSt[12] {}; // [8]=ggttLo [9]=ggttHi [10]=auth operand [11]=rsaOffset (diag)
 static uint8_t *g15HucVa {};
 static uint64_t g15HucG {};
 static void g15HucAuthAttempt() {
@@ -3032,6 +3032,8 @@ static void g15HucAuthAttempt() {
  if(!dmaDone){ pub(6); SYSLOG("igfx","G15 HuC: DMA estourou o tempo"); return; }
  uint32_t req[2] {};
  XEGUCHuc::buildAuthRequest(ggtt+css.rsaOffset,req);
+ st[8]=static_cast<uint32_t>(ggtt); st[9]=static_cast<uint32_t>(ggtt>>32);
+ st[10]=req[1]; st[11]=css.rsaOffset;
  uint32_t resp[4] {},us=0;
  const uint32_t ar=g15Ct70Send(req,2,resp,us);
  st[4]=ar;
