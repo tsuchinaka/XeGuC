@@ -74,6 +74,14 @@ int main() {
 	assert(!authenticated(0x00000080U));  // pre-Gen11 HUC_STATUS2 bit 7 must not count
 	assert(!authenticated(0xFFFFFFFEU));
 
-	printf("PASS test_huc_policy: CSS validation, auth request, status decode\n");
+	// DMA_GUC_WOPCM_OFFSET must be locked with HUC_LOADING_AGENT_GUC (bit 1)
+	// plus GUC_WOPCM_OFFSET_VALID (bit 0), as i915's uc_init_wopcm() does.
+	assert(kDmaGucWopcmOffsetReg == 0xC340U);
+	assert(kHucLoadingAgentGuc == 0x2U);
+	assert(wopcmOffsetValue(0x100000U) == 0x100003U);
+	assert((wopcmOffsetValue(0x100000U) & kGucWopcmOffsetValid) != 0);
+	assert((wopcmOffsetValue(0x100000U) & kHucLoadingAgentGuc) != 0);
+
+	printf("PASS test_huc_policy: CSS validation, auth request, status decode, WOPCM agent\n");
 	return 0;
 }

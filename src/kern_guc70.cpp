@@ -2958,33 +2958,52 @@ static uint64_t g15E7FwG {};
 // HuC bring-up (-wex-g15-huc): DMA do tgl_huc.bin (registro XeGuCHuCFirmware do
 // XeGuCFirmware.kext) para o WOPCM + AUTHENTICATE_HUC (0x4000) via CTB, espelho
 // do intel_huc_fw_upload/intel_huc_auth do i915 (dst offset 0: o HW ignora o
-// endereco de destino do HuC). O i915 sobe o HuC antes do GuC; aqui a tentativa
-// roda apos o CTB subir (g15Ct70Up) — aceitacao com o GuC rodando e o experimento.
+// endereco de destino do HuC).
+// Causa do resp 0xE000030B: o loadGuCBinary da Apple travava
+// DMA_GUC_WOPCM_OFFSET (0xC340) com base|GUC_WOPCM_OFFSET_VALID e SEM o bit
+// HUC_LOADING_AGENT_GUC (bit 1). O i915 sempre seta esse bit (uc_init_wopcm;
+// "Always set HUC_LOADING_AGENT_GUC bit in WOPCM offset register": o registro
+// e write-once e, travado sem o bit, o upload/auth do HuC falha). O i915
+// tambem carrega o HuC ANTES do GuC: aqui o preload roda em g15AdsWrap
+// (initSchedControl, dentro do loadGuCBinary, antes do lock WOPCM e do DMA do
+// GuC) travando 0xC050/0xC340 com os valores da propria Apple + bit 1; o
+// patch de 0x202d4 garante o bit mesmo se o preload nao rodar. A tentativa
+// pos-CTB em g15Ct70Up faz o fallback (DMA tardio) e envia o AUTHENTICATE_HUC.
 // Toda falha e logada e tolerada (o GuC segue sem HuC). Forcewake GT bit 14
 // (mapa-donos: 0 fb, 5 rps, 6 e7, 8, 9 init, 10 panic, 11 ct70up, 12 slpc, 13 fb2).
 // Estagios publicados em G15HucAuth: 1 sem blob, 2 CSS invalido, 3 sem accel/SMB,
 // 4 alloc, 5 forcewake, 6 DMA timeout, 7 auth H2G falhou, 8 auth sem verificacao,
 // 9 autenticado (bit 0 de GEN11_HUC_KERNEL_LOAD_INFO 0xC1DC).
+// G15HucPrep (preload antes do GuC), 16 u32: [0] estagio (1 sem blob, 2 CSS
+// invalido, 3 sem funcoes/calc, 4 alloc, 5 forcewake, 6 WOPCM sem bit1/readback
+// divergente, 7 DMA timeout, 8 DMA ok, 9 ja autenticado), [1] 0xC340 antes,
+// [2] 0xC050 antes, [3] 0xC340 depois, [4] 0xC050 depois, [5] 0xC1DC depois do
+// DMA, [6] DMA_CTRL final, [7] ggttLo, [8] ggttHi, [9] dmaSize, [10] rsaOffset,
+// [11] querC340, [12] querC050, [13] base bruto, [14] size bruto, [15] 0.
 static uint32_t g15HucSt[12] {}; // [8]=ggttLo [9]=ggttHi [10]=auth operand [11]=rsaOffset (diag)
+static uint32_t g15HucPrep[16] {};
 static uint8_t *g15HucVa {};
 static uint64_t g15HucG {};
-static void g15HucAuthAttempt() {
- auto m=g15HangMmio; auto accel=g15E7Accel;
- auto &st=g15HucSt;
- auto pub=[&](uint32_t stage){ st[0]=stage; IORegistryEntry::getRegistryRoot()->setProperty("G15HucAuth",st,sizeof(st)); };
- if(!m || !accel){ pub(3); return; }
+static void *g15HucBuf {};
+static uint32_t g15HucDmaSz {}, g15HucVer {}, g15HucBlobLen {}, g15HucRsaOff {};
+static bool g15HucDmaDone {}, g15HucPreDone {};
+static void (*g15WopcmCalc)(void *, uint64_t, void *) {};
+
+static bool g15HucFwAcq(volatile uint8_t *m) {
  auto r=[&](uint32_t a){return *reinterpret_cast<volatile uint32_t *>(m+a);};
  auto w=[&](uint32_t a,uint32_t v){*reinterpret_cast<volatile uint32_t *>(m+a)=v;};
  constexpr uint32_t fwBit=1U<<14;
- auto fwAcq=[&]()->bool{
-  w(0xA188,(fwBit<<16)|fwBit);
-  uint32_t fw=0; for(int i=0;i<1000 && !((fw=r(0x130044))&fwBit);++i)IODelay(10);
-  return (fw&fwBit)!=0;
- };
- auto fwRel=[&](){ w(0xA188,fwBit<<16); };
- if(!fwAcq()){ pub(5); SYSLOG("igfx","G15 HuC: sem forcewake"); return; }
- st[1]=r(XEGUCHuc::kHucLoadInfoReg);
- if(XEGUCHuc::authenticated(st[1])){ fwRel(); st[6]=1; pub(9); SYSLOG("igfx","G15 HuC: ja autenticado (0xC1DC=%08x)",st[1]); return; }
+ w(0xA188,(fwBit<<16)|fwBit);
+ uint32_t fw=0; for(int i=0;i<1000 && !((fw=r(0x130044))&fwBit);++i)IODelay(10);
+ return (fw&fwBit)!=0;
+}
+static void g15HucFwRel(volatile uint8_t *m) {
+ constexpr uint32_t fwBit=1U<<14;
+ *reinterpret_cast<volatile uint32_t *>(m+0xA188)=fwBit<<16;
+}
+// Carrega o blob HuC (XeGuCHuCFirmware) e aloca o buffer GGTT uma vez (idempotente).
+// Devolve 0 ok ou estagio 1 (sem blob), 2 (CSS), 3 (sem funcoes), 4 (alloc).
+static uint32_t g15HucLoadImage(uint8_t *accel) {
  const uint8_t *blob=nullptr; size_t blobLen=0;
  {
   auto match=IOService::serviceMatching("XeGuCFirmware");
@@ -2999,30 +3018,32 @@ static void g15HucAuthAttempt() {
    }
   }
  }
- if(!blob || !blobLen){ fwRel(); pub(1); SYSLOG("igfx","G15 HuC: blob ausente no registro"); return; }
+ if(!blob || !blobLen){ SYSLOG("igfx","G15 HuC: blob ausente no registro"); return 1; }
  auto css=XEGUCHuc::parseCss(blob,blobLen);
- if(!css.ok){ fwRel(); pub(2); SYSLOG("igfx","G15 HuC: CSS invalido no blob"); return; }
- st[2]=css.dmaSize; st[3]=css.version; st[7]=static_cast<uint32_t>(blobLen);
- if(!g15SmbWithOptions || !g15SmbVa || !g15MbGpuVa){ fwRel(); pub(3); return; }
+ if(!css.ok){ SYSLOG("igfx","G15 HuC: CSS invalido no blob"); return 2; }
+ g15HucDmaSz=css.dmaSize; g15HucVer=css.version; g15HucBlobLen=static_cast<uint32_t>(blobLen); g15HucRsaOff=css.rsaOffset;
+ if(!g15SmbWithOptions || !g15SmbVa || !g15MbGpuVa) return 3;
  const uint32_t need=css.dmaSize+0x100;
- uint64_t ggtt=g15HucG;
  if(!g15HucVa){
   auto al=[](uint32_t v){return (v+0xFFFU)&~0xFFFU;};
   auto buf=g15SmbWithOptions(*reinterpret_cast<void **>(accel+0x150),al(need),2,0);
-  if(!buf){ fwRel(); pub(4); return; }
-  auto va=reinterpret_cast<uint8_t *>(g15SmbVa(buf)); ggtt=g15MbGpuVa(buf);
-  if(!va || (ggtt&0xFFFU)){ fwRel(); pub(4); return; }
+  if(!buf) return 4;
+  auto va=reinterpret_cast<uint8_t *>(g15SmbVa(buf));
+  const uint64_t ggtt=g15MbGpuVa(buf);
+  if(!va || (ggtt&0xFFFU)) return 4;
   memcpy(va,blob,need);
   for(uint32_t o=0;o<need;o+=64)g15Clf(va+o);
   __asm__ volatile("mfence":::"memory");
-  g15HucVa=va; g15HucG=ggtt;
+  g15HucVa=va; g15HucG=ggtt; g15HucBuf=buf;
  }
- // DMA in xe uc_fw_xfer form: src GGTT, dst 0 in WOPCM space, masked
- // HUC_UKERNEL|START_DMA, wait DMA_CTRL.START_DMA clear, masked disable.
- // The reused GuC-load sequence never waited for DMA completion (it
- // polled the TLB-invalidate register before even starting the DMA),
- // so AUTHENTICATE_HUC raced the transfer and drew resp 0xE000030B.
- w(0xC310,css.dmaSize);
+ return 0;
+}
+// DMA in xe uc_fw_xfer form: src GGTT, dst 0 in WOPCM space, masked
+// HUC_UKERNEL|START_DMA, wait DMA_CTRL.START_DMA clear, masked disable.
+static bool g15HucDma(volatile uint8_t *m,uint32_t dmaSize,uint64_t ggtt) {
+ auto r=[&](uint32_t a){return *reinterpret_cast<volatile uint32_t *>(m+a);};
+ auto w=[&](uint32_t a,uint32_t v){*reinterpret_cast<volatile uint32_t *>(m+a)=v;};
+ w(0xC310,dmaSize);
  w(0xC300,static_cast<uint32_t>(ggtt));
  w(0xC304,(static_cast<uint32_t>(ggtt>>32)&0xFFFFU)|0x80000U);
  w(0xC308,0);
@@ -3034,20 +3055,87 @@ static void g15HucAuthAttempt() {
  bool dmaDone=false;
  for(int i=0;i<100000 && !dmaDone;++i){ dmaDone=(r(0xC314)&1)==0; if(!dmaDone)IODelay(1); }
  w(0xC314,0x02000000U);
- fwRel();
- if(!dmaDone){ pub(6); SYSLOG("igfx","G15 HuC: DMA estourou o tempo"); return; }
+ return dmaDone;
+}
+// Preload chamado por g15AdsWrap (initSchedControl dentro do loadGuCBinary, antes
+// do lock WOPCM e do DMA do GuC): trava 0xC050/0xC340 com o layout calculado
+// pela propria Apple (checkWOPCMSettings) + HUC_LOADING_AGENT_GUC e faz o DMA
+// do HuC antes do GuC (ordem do i915). Idempotente; falha e tolerada.
+static void g15HucPreload(void *guc,volatile uint8_t *m) {
+ if(!guc || !m || !checkKernelArgument("-wex-g15-huc") || g15HucPreDone) return;
+ g15HucPreDone=true;
+ auto &p=g15HucPrep;
+ auto pub=[&](uint32_t stage){ p[0]=stage; IORegistryEntry::getRegistryRoot()->setProperty("G15HucPrep",p,sizeof(p)); };
+ auto r=[&](uint32_t a){return *reinterpret_cast<volatile uint32_t *>(m+a);};
+ auto w=[&](uint32_t a,uint32_t v){*reinterpret_cast<volatile uint32_t *>(m+a)=v;};
+ auto accel=*reinterpret_cast<uint8_t **>(static_cast<uint8_t *>(guc)+0x38);
+ p[1]=r(0xC340); p[2]=r(0xC050);
+ if(!accel){ pub(3); return; }
+ if(!g15HucFwAcq(m)){ pub(5); return; }
+ if(XEGUCHuc::authenticated(r(XEGUCHuc::kHucLoadInfoReg))){ g15HucFwRel(m); pub(9); return; }
+ if(!(p[1]&1) && !(p[2]&1)) {
+  if(!g15WopcmCalc){ g15HucFwRel(m); pub(3); return; }
+  uint64_t range[2] {0,0};
+  g15WopcmCalc(guc,0,range);
+  const uint32_t base=static_cast<uint32_t>(range[0]);
+  const uint32_t size=static_cast<uint32_t>(range[1])&0xFFFFF000U;
+  p[13]=base; p[14]=static_cast<uint32_t>(range[1]);
+  p[11]=base|3U; p[12]=size|1U;
+  if(!base || !size || (base&0x3FFFU)){ g15HucFwRel(m); pub(6); return; }
+  w(0xC050,size|1U);            // GUC_WOPCM_SIZE (LOCKED) primeiro, como o uc_init_wopcm
+  w(0xC340,base|3U);            // base | VALID | HUC_LOADING_AGENT_GUC
+  p[3]=r(0xC340); p[4]=r(0xC050);
+  if(p[3]!=(base|3U) || p[4]!=(size|1U)){ g15HucFwRel(m); pub(6); return; }
+ } else {
+  p[3]=p[1]; p[4]=p[2];
+  if(!(p[1]&2) || !(p[2]&1)){ g15HucFwRel(m); pub(6); return; }
+ }
+ const uint32_t st=g15HucLoadImage(accel);
+ if(st){ g15HucFwRel(m); pub(st); return; }
+ const bool done=g15HucDma(m,g15HucDmaSz,g15HucG);
+ p[5]=r(XEGUCHuc::kHucLoadInfoReg); p[6]=r(0xC314);
+ p[7]=static_cast<uint32_t>(g15HucG); p[8]=static_cast<uint32_t>(g15HucG>>32);
+ p[9]=g15HucDmaSz; p[10]=g15HucRsaOff;
+ g15HucFwRel(m);
+ if(!done){ pub(7); return; }
+ g15HucDmaDone=true;
+ pub(8);
+ SYSLOG("igfx","G15 HuC prep: DMA ok c340=%08x c050=%08x c1dc=%08x ggtt=%08x:%08x",
+  p[3],p[4],p[5],p[8],p[7]);
+}
+static void g15HucAuthAttempt() {
+ auto m=g15HangMmio; auto accel=g15E7Accel;
+ auto &st=g15HucSt;
+ auto pub=[&](uint32_t stage){ st[0]=stage; IORegistryEntry::getRegistryRoot()->setProperty("G15HucAuth",st,sizeof(st)); };
+ if(!m || !accel){ pub(3); return; }
+ auto r=[&](uint32_t a){return *reinterpret_cast<volatile uint32_t *>(m+a);};
+ if(!g15HucFwAcq(m)){ pub(5); SYSLOG("igfx","G15 HuC: sem forcewake"); return; }
+ st[1]=r(XEGUCHuc::kHucLoadInfoReg);
+ if(XEGUCHuc::authenticated(st[1])){ g15HucFwRel(m); st[6]=1; pub(9); SYSLOG("igfx","G15 HuC: ja autenticado (0xC1DC=%08x)",st[1]); return; }
+ if(!g15HucDmaDone || !g15HucVa) {
+  const uint32_t stage=g15HucLoadImage(accel);
+  if(stage){ g15HucFwRel(m); pub(stage); return; }
+  const bool dmaDone=g15HucDma(m,g15HucDmaSz,g15HucG);
+  g15HucFwRel(m);
+  if(!dmaDone){ pub(6); SYSLOG("igfx","G15 HuC: DMA estourou o tempo"); return; }
+  g15HucDmaDone=true;
+ } else {
+  g15HucFwRel(m);
+ }
+ st[2]=g15HucDmaSz; st[3]=g15HucVer; st[7]=g15HucBlobLen;
+ const uint64_t ggtt=g15HucG;
  uint32_t req[2] {};
- XEGUCHuc::buildAuthRequest(ggtt+css.rsaOffset,req);
+ XEGUCHuc::buildAuthRequest(ggtt+g15HucRsaOff,req);
  st[8]=static_cast<uint32_t>(ggtt); st[9]=static_cast<uint32_t>(ggtt>>32);
- st[10]=req[1]; st[11]=css.rsaOffset;
+ st[10]=req[1]; st[11]=g15HucRsaOff;
  uint32_t resp[4] {},us=0;
  const uint32_t ar=g15Ct70Send(req,2,resp,us);
  st[4]=ar;
  if((ar>>28)!=0xFU){ pub(7); SYSLOG("igfx","G15 HuC: auth H2G falhou resp %08x",ar); return; }
  bool ok=false; uint32_t after=0;
- if(fwAcq()){
+ if(g15HucFwAcq(m)){
   for(int i=0;i<200 && !ok;++i){ after=r(XEGUCHuc::kHucLoadInfoReg); ok=XEGUCHuc::authenticated(after); if(!ok)IODelay(1000); }
-  fwRel();
+  g15HucFwRel(m);
  }
  st[5]=after; st[6]=ok?1U:0U;
  pub(ok?9U:8U);
@@ -5476,6 +5564,7 @@ static uint64_t g15AdsWrap(void *guc) {
   auto accel=*reinterpret_cast<uint8_t **>(static_cast<uint8_t *>(guc)+0x38);
   g15HangMmio=accel ? *reinterpret_cast<volatile uint8_t **>(accel+0x1240) : nullptr;
   if(r&0xFF)g15Ads70Build(guc,g15HangMmio);
+  if(checkKernelArgument("-wex-g15-huc"))g15HucPreload(guc,g15HangMmio);   // HuC antes do GuC (ordem do i915)
   g15Guc70WatchArm();
   IORegistryEntry::getRegistryRoot()->setProperty("G15GucAds70",g15Guc70Rec,sizeof(g15Guc70Rec));
   SYSLOG("igfx","G15 GuC 70 ADS: estado %u ads %08x sz %x log %08x devid %08x prm %08x %08x %08x %08x %08x %08x",
@@ -5535,6 +5624,34 @@ __attribute__((noinline)) static void g15Sched4Diag(KernelPatcher &patcher,size_
  }
  IORegistryEntry::getRegistryRoot()->setProperty("G15Sched4Diag",state);
  SYSLOG("igfx","G15 sched4 diag v2: %s",state);
+ // HuC: o loadGuCBinary da Apple grava DMA_GUC_WOPCM_OFFSET (0xC340) = base|1
+ // (GUC_WOPCM_OFFSET_VALID) e trava o registro (write-once) sem o bit
+ // HUC_LOADING_AGENT_GUC (1<<1). O i915 sempre seta o bit (uc_init_wopcm); sem
+ // ele o upload/auth do HuC falha (AUTHENTICATE_HUC responde 0xE000030B).
+ // Troca 0x202d4..0x202dd: mov $1,%ecx; mov (%r15),%edx; or %ecx,%edx
+ // por: mov (%r15),%edx; or $3,%edx; xor %ecx,%ecx; inc %ecx -> 0xC340=base|3
+ // mantendo ecx=1 para C050 e 0xCEE8.
+ if(checkKernelArgument("-wex-g15-huc")) {
+  const char *hst="Mismatch";
+  if(fn==address+0x20102 && size>0x202de) {
+   static const uint8_t hfind[10] {0xb9,0x01,0x00,0x00,0x00,0x41,0x8b,0x17,0x09,0xca};
+   static const uint8_t hrepl[10] {0x41,0x8b,0x17,0x83,0xca,0x03,0x31,0xc9,0xff,0xc1};
+   auto hsite=reinterpret_cast<uint8_t *>(address+0x202d4);
+   if(!memcmp(hsite,hfind,sizeof(hfind))) {
+    KernelPatcher::LookupPatch hpatch {&kextIntelTGL,hfind,hrepl,sizeof(hrepl),1};
+    patcher.applyLookupPatch(&hpatch,hsite,sizeof(hrepl)+1);
+    hst=!memcmp(hsite,hrepl,sizeof(hrepl))?"Ready":"PatchFailed";
+    patcher.clearError();
+   }
+  }
+  IORegistryEntry::getRegistryRoot()->setProperty("G15HucWopcmPatch",hst);
+  SYSLOG("igfx","G15 HuC WOPCM agent patch: %s",hst);
+  g15WopcmCalc=reinterpret_cast<decltype(g15WopcmCalc)>(patcher.solveSymbol<mach_vm_address_t>(index,
+   "__ZN13IGHardwareGuC18checkWOPCMSettingsEmR14IOVirtualRange",address,size));
+  patcher.clearError();
+ } else {
+  IORegistryEntry::getRegistryRoot()->setProperty("G15HucWopcmPatch","Off");
+ }
  if(xgArg("-wex-g15-guc70")) {
   // etapa 1 do GuC 70: troca pelo 70, ADS/parametros 70 no g15AdsWrap e panic de diagnostico logo depois do READY
   g15SmbWithOptions=reinterpret_cast<decltype(g15SmbWithOptions)>(patcher.solveSymbol<mach_vm_address_t>(index,

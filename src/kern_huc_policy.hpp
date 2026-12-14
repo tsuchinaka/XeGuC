@@ -25,6 +25,9 @@ namespace XEGUCHuc {
 static constexpr uint32_t kAuthenticateHucAction = 0x4000U;
 static constexpr uint32_t kHucLoadInfoReg        = 0xC1DCU;
 static constexpr uint32_t kHucLoadSuccessful     = 1U << 0;
+static constexpr uint32_t kDmaGucWopcmOffsetReg  = 0xC340U;
+static constexpr uint32_t kGucWopcmOffsetValid   = 1U << 0;
+static constexpr uint32_t kHucLoadingAgentGuc    = 1U << 1;  // DMA_GUC_WOPCM_OFFSET bit 1
 
 struct CssInfo {
 	bool ok {};
@@ -69,6 +72,17 @@ inline void buildAuthRequest(uint64_t rsaGgttOffset, uint32_t out[2]) {
 
 inline bool authenticated(uint32_t loadInfo) {
 	return (loadInfo & kHucLoadSuccessful) == kHucLoadSuccessful;
+}
+
+// DMA_GUC_WOPCM_OFFSET value for a GuC WOPCM base when HuC is loaded and
+// authenticated by the GuC. i915's uc_init_wopcm() writes base |
+// HUC_LOADING_AGENT_GUC | GUC_WOPCM_OFFSET_VALID (and later kernels always set
+// the agent bit: the register is write-once, and locking it without the bit
+// breaks later HuC firmware upload/auth). Apple's loadGuCBinary only writes
+// base | GUC_WOPCM_OFFSET_VALID, which is why AUTHENTICATE_HUC fails with
+// RESPONSE_FAILURE error 0x30B.
+inline uint32_t wopcmOffsetValue(uint32_t gucWopcmBase) {
+	return gucWopcmBase | kGucWopcmOffsetValid | kHucLoadingAgentGuc;
 }
 
 }  // namespace XEGUCHuc
