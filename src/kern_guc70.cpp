@@ -3017,7 +3017,11 @@ static void g15HucAuthAttempt() {
   __asm__ volatile("mfence":::"memory");
   g15HucVa=va; g15HucG=ggtt;
  }
- // DMA (mesma sequencia de registros do g15E7Load; dst 0 = ignorado pelo HW p/ HuC).
+ // DMA in xe uc_fw_xfer form: src GGTT, dst 0 in WOPCM space, masked
+ // HUC_UKERNEL|START_DMA, wait DMA_CTRL.START_DMA clear, masked disable.
+ // The reused GuC-load sequence never waited for DMA completion (it
+ // polled the TLB-invalidate register before even starting the DMA),
+ // so AUTHENTICATE_HUC raced the transfer and drew resp 0xE000030B.
  w(0xC310,css.dmaSize);
  w(0xC300,static_cast<uint32_t>(ggtt));
  w(0xC304,(static_cast<uint32_t>(ggtt>>32)&0xFFFFU)|0x80000U);
@@ -3026,8 +3030,10 @@ static void g15HucAuthAttempt() {
  __asm__ volatile("sfence":::"memory");
  w(0xCEE8,1);
  for(int i=0;i<1000 && (r(0xCEE8)&1);++i)IODelay(10);
- const bool dmaDone=(r(0xCEE8)&1)==0;
- w(0xC314,0xFFFF0011U);
+ w(0xC314,0x02010201U);
+ bool dmaDone=false;
+ for(int i=0;i<100000 && !dmaDone;++i){ dmaDone=(r(0xC314)&1)==0; if(!dmaDone)IODelay(1); }
+ w(0xC314,0x02000000U);
  fwRel();
  if(!dmaDone){ pub(6); SYSLOG("igfx","G15 HuC: DMA estourou o tempo"); return; }
  uint32_t req[2] {};
