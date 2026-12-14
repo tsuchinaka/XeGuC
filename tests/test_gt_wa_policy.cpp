@@ -59,6 +59,10 @@ int main() {
 
     io.regs[XEGUCGtWa::MCRSelector] = UINT32_MAX;
     assert(!XEGUCGtWa::applyAll(io, true, true, true).qualified);
+    assert(!XEGUCGtWa::isAllowedInEngineRegset(XEGUCGtWa::DFRRatioChicken));
+    assert(!XEGUCGtWa::isAllowedInEngineRegset(XEGUCGtWa::VDBox0CgCtl));
+    assert(!XEGUCGtWa::isAllowedInEngineRegset(0x1D3F10U));
+    assert(XEGUCGtWa::isAllowedInEngineRegset(XEGUCGtWa::CSDebugMode1));
 
     std::puts("PASS test_gt_wa_policy: MCR DFR_DISABLE, VDBox0 clock gate, engine MCR WAs, fail-closed checks");
     return 0;

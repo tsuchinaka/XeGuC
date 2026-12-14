@@ -2966,10 +2966,10 @@ static uint32_t g15E6Regset(G15GucMmioReg70 *out,uint32_t base,bool rcs,uint32_t
   add(0x20EC,true,true); add(0xE4F4,true,true); add(0x20A0,false,true); add(0xE18C,true,true);
   add(0xE48C,true,true); add(0x20E0,true,true); add(0xB004,false,true);
   add(0x2050,true,false);                                    // v8h17: RING_PSMI_CTL (Wa_1607297627)
-  if(g15GucGtWaEnabled())add(0x9550,false,true);             // Wa_14011059788: DFR_DISABLE (MCR)
   if(!checkKernelArgument("-wex-g15-guc70-nogsync"))add(0xB0A0,false,false);   // v8h22: GSYNC desligado sobrevive ao reset do motor
  }
- if((base==0x1C0000U || base==0x1D0000U) && g15GucGtWaEnabled())add(base+0x3F10U,false,false); // Wa_14011060649: VDBox0 IECP clock gate disable
+ // Nota: 0x9550 (DFR_DISABLE GT) e 0x1C3F10 (VDBox0 GT) sobrevivem ao reset de motor e NAO entram no ads.reg_state_list
+ // (GuC 70 retorna c000=800074ec INIT_MMIO_SAVE_RESTORE_INVALID); g15GucGtWaNow preserva no boot, GDRST e wake.
  for(uint32_t i=0;i<12;++i)add(base+0x4D0+4*i,false,false); // RING_FORCE_TO_NONPRIV
  for(uint32_t i=0;i<32;++i)add(0xB020+4*i,false,false);     // GEN9_LNCFCMOCS
  static const uint32_t eu[7] {0xE458,0xE558,0xE658,0xE758,0xE45C,0xE55C,0xE65C};
@@ -5364,7 +5364,7 @@ static uint64_t g15AdsWrap(void *guc) {
  if(g15Guc70On && guc) {   // etapa 1 do GuC 70: ADS e parametros proprios (o ADS 33 da Apple fica sem uso)
   auto accel=*reinterpret_cast<uint8_t **>(static_cast<uint8_t *>(guc)+0x38);
   g15HangMmio=accel ? *reinterpret_cast<volatile uint8_t **>(accel+0x1240) : nullptr;
-  if(r&0xFF){g15GucGtWaNow(g15HangMmio);g15Ads70Build(guc,g15HangMmio);}
+  if(r&0xFF)g15Ads70Build(guc,g15HangMmio);
   g15Guc70WatchArm();
   IORegistryEntry::getRegistryRoot()->setProperty("G15GucAds70",g15Guc70Rec,sizeof(g15Guc70Rec));
   SYSLOG("igfx","G15 GuC 70 ADS: estado %u ads %08x sz %x log %08x devid %08x prm %08x %08x %08x %08x %08x %08x",

@@ -45,7 +45,13 @@ struct State {
 
 inline uint32_t firstSubslice(uint32_t dssMask) {
     if (!dssMask || dssMask == UINT32_MAX) return 0U;
-    return static_cast<uint32_t>(__builtin_ctz(dssMask) & 7U);
+    return static_cast<uint32_t>(__builtin_ctz(dssMask)) & 7U;
+}
+
+// 0x9550 and 0x1C3F10 are GT-domain WAs (survive engine resets per Linux i915/xe);
+// GuC 70 rejects non-engine GT registers in ads.reg_state_list with c000=800074ec.
+inline constexpr bool isAllowedInEngineRegset(uint32_t reg) {
+    return reg != DFRRatioChicken && reg != VDBox0CgCtl && reg != (VDBox0CgCtl + 0x10000U);
 }
 
 inline uint32_t mcrSteerReadSelector(uint32_t origSelector, uint32_t dssMask) {
