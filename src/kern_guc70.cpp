@@ -20,6 +20,7 @@
 #include "kern_v8h_fast.hpp"
 #include "kern_e7_recovery_policy.hpp"
 #include "kern_m3o_wake_policy.hpp"
+#include "kern_gt_wa_policy.hpp"
 
 #define kextIntelTGL xegucTgl
 // Defaults (no boot-args needed). These old fork names are treated as set; each has an off switch:
@@ -1665,6 +1666,9 @@ static int g15PsmiOn=-1; static bool g15PsmiOk {}; static uint32_t g15PsmiN[5] {
 static uint32_t g15Mocs[120] {}; static uint32_t g15MocsN {}; static bool g15MocsPub {};   // v8h18 (+PAT 0..7 indices 112..119)
 static int g15EngOn=-1; static uint32_t g15EngRb[9] {};   // v8h19: 0-3 RING_MODE lido, 4-7 HWSTAM lido (RCS BCS VCS VECS), 8 aplicacoes
 static int g15GsyOn=-1; static uint32_t g15GsyG[3] {};   // v8h22
+static bool g15GucGtWaEnabled();
+static void g15GucGtWaLocked(volatile uint8_t *m,uint32_t fwMask);
+static void g15GucGtWaNow(volatile uint8_t *m);
 static void g15PsmiApply(bool check) {
  if(g15PsmiOn<0)g15PsmiOn=checkKernelArgument("-wex-g15-guc70-nopsmi")?0:1;
  auto m=g15HangMmio; if(!g15PsmiOn || !m)return;
@@ -1672,8 +1676,13 @@ static void g15PsmiApply(bool check) {
  auto w=[&](uint32_t a,uint32_t v){*reinterpret_cast<volatile uint32_t *>(m+a)=v;};
  static const uint32_t fwr[4] {0xA188,0xA278,0xA540,0xA560}, fwa[4] {0x130044,0xD84,0xD50,0xD70};
  for(auto f:fwr)w(f,0x20002000);
- for(int k=0;k<4;++k)for(int i=0;i<500 && !(r(fwa[k])&0x2000);++i)IODelay(10);
+ uint32_t fwMask=0;
+ for(int k=0;k<4;++k){
+  for(int i=0;i<500 && !(r(fwa[k])&0x2000);++i)IODelay(10);
+  if(r(fwa[k])&0x2000)fwMask|=1U<<k;
+ }
  if(!check) {   // v8h19: como o i915/Xe com GuC (start_engine / intel_engine_set_hwsp_writemask) em cada carga do GuC
+  g15GucGtWaLocked(m,fwMask);
   if(g15EngOn<0){g15EngOn=(checkKernelArgument("-wex-g15-guc70-noringmode")?0:1)|(checkKernelArgument("-wex-g15-guc70-nohwstam")?0:2);}
   static const uint32_t eb[4] {0x2000,0x22000,0x1C0000,0x1C8000};
   for(int i=0;i<4;++i) {
@@ -2739,20 +2748,44 @@ static constexpr size_t g15TrCount=sizeof(g15TrNames)/sizeof(g15TrNames[0]);
 static mach_vm_address_t g15TrOrg[g15TrCount] {};
 static uint32_t g15TrSeen[g15TrCount] {};
 static uint32_t g15TrSeq {};
-// v17: WAs de motor do G15GtWa para o modo GuC (copia autossuficiente; no host ficam em tglCSBInitialize).
+struct G15GtWaMmio {
+ volatile uint8_t *m;
+ uint32_t read(uint32_t a) const {return *reinterpret_cast<volatile uint32_t *>(m+a);}
+ void write(uint32_t a,uint32_t v) const {*reinterpret_cast<volatile uint32_t *>(m+a)=v;(void)*reinterpret_cast<volatile uint32_t *>(m+a);}
+};
+static uint32_t g15GtWaN {};
+static bool g15GucGtWaEnabled() {
+ return !checkKernelArgument("-wex-g15-gtwa-off") && !checkKernelArgument("-wex-tgl-no-gt-wa");
+}
+// v17/v18: WAs de GT, VDBox0 e motor do XEGUCGtWa (0x9550 DFR_DISABLE MCR, 0x1C3F10 VDBox0 IECP, 0x20EC/0x2050/0xE4F4/0xE48C/0xE18C MCR, 0x20A0).
+static void g15GucGtWaLocked(volatile uint8_t *m,uint32_t fwMask) {
+ if(!m || !g15GucGtWaEnabled())return;
+ G15GtWaMmio io{m};
+ auto r=[&](uint32_t a){return io.read(a);};
+ auto w=[&](uint32_t a,uint32_t v){io.write(a,v);};
+ const bool ren=(fwMask&2U)!=0, vd=(fwMask&4U)!=0;
+ const XEGUCGtWa::State st=XEGUCGtWa::applyAll(io,ren,vd,ren);
+ if(ren){const uint32_t ff=r(0x20A0);if(ff!=~0U && !(ff&(1U<<19)))w(0x20A0,ff|(1U<<19));}
+ const uint32_t n=__atomic_add_fetch(&g15GtWaN,1,__ATOMIC_RELAXED);
+ uint32_t g[5] {fwMask,ren?r(0x20A0):0U,ren?XEGUCGtWa::readMCR(io,0xE4F4):0U,ren?XEGUCGtWa::readMCR(io,0xE48C):0U,ren?XEGUCGtWa::readMCR(io,0xE18C):0U};
+ uint32_t det[12] {fwMask,st.qualified?1U:0U,st.dfrOk?1U:0U,st.dfrVal,st.vdboxOk?1U:0U,st.vdboxVal,st.dssFuse,st.mcrSel,
+  ren?r(0x20EC):0U,ren?r(0x2050):0U,ren?r(0x20A0):0U,n};
+ IORegistryEntry::getRegistryRoot()->setProperty("G15GucGtWa",g,sizeof(g));
+ IORegistryEntry::getRegistryRoot()->setProperty("G15Guc70GtWa",det,sizeof(det));
+}
 static void g15GucGtWaNow(volatile uint8_t *m) {
- if(!m || checkKernelArgument("-wex-g15-gtwa-off"))return;
+ if(!m || !g15GucGtWaEnabled())return;
  auto r=[&](uint32_t a){return *reinterpret_cast<volatile uint32_t *>(m+a);};
  auto w=[&](uint32_t a,uint32_t v){*reinterpret_cast<volatile uint32_t *>(m+a)=v;(void)*reinterpret_cast<volatile uint32_t *>(m+a);};
- w(0xA278,0x02000200);   // bit 9 (o 0 e do framebuffer)
- bool fw=false;for(unsigned i=0;i<500 && !fw;++i){fw=r(0xD84)&0x200;if(!fw)IODelay(100);}
- const uint32_t ff=r(0x20A0); if(ff!=~0U)w(0x20A0,ff|(1U<<19));
- const uint32_t sel=r(0xFDC); if(sel!=~0U)w(0xFDC,sel|0x80000000U);
- w(0xE4F4,(1U<<24)|(1U<<8)); w(0xE48C,(1U<<25)|(1U<<9)); w(0xE18C,(1U<<31)|(1U<<15));
- if(sel!=~0U)w(0xFDC,sel);
- uint32_t g[5] {static_cast<uint32_t>(fw),r(0x20A0),r(0xE4F4),r(0xE48C),r(0xE18C)};
- IORegistryEntry::getRegistryRoot()->setProperty("G15GucGtWa",g,sizeof(g));
- w(0xA278,0x02000000);
+ static const uint32_t fwr[4] {0xA188,0xA278,0xA540,0xA560}, fwa[4] {0x130044,0xD84,0xD50,0xD70};
+ for(auto f:fwr)w(f,0x02000200U);   // bit 9 (separado do FB=0, tick=5, PSMI=13)
+ uint32_t fwMask=0;
+ for(int k=0;k<4;++k){
+  for(int i=0;i<500 && !(r(fwa[k])&0x200U);++i)IODelay(10);
+  if(r(fwa[k])&0x200U)fwMask|=1U<<k;
+ }
+ g15GucGtWaLocked(m,fwMask);
+ for(auto f:fwr)w(f,0x02000000U);
 }
 template <size_t I> static uint64_t g15TrWrap(uint64_t a,uint64_t b,uint64_t c,uint64_t d,uint64_t e,uint64_t f) {
  const uint32_t n=__atomic_add_fetch(&g15TrSeen[I],1,__ATOMIC_RELAXED);
@@ -2933,8 +2966,10 @@ static uint32_t g15E6Regset(G15GucMmioReg70 *out,uint32_t base,bool rcs,uint32_t
   add(0x20EC,true,true); add(0xE4F4,true,true); add(0x20A0,false,true); add(0xE18C,true,true);
   add(0xE48C,true,true); add(0x20E0,true,true); add(0xB004,false,true);
   add(0x2050,true,false);                                    // v8h17: RING_PSMI_CTL (Wa_1607297627)
+  if(g15GucGtWaEnabled())add(0x9550,false,true);             // Wa_14011059788: DFR_DISABLE (MCR)
   if(!checkKernelArgument("-wex-g15-guc70-nogsync"))add(0xB0A0,false,false);   // v8h22: GSYNC desligado sobrevive ao reset do motor
  }
+ if((base==0x1C0000U || base==0x1D0000U) && g15GucGtWaEnabled())add(base+0x3F10U,false,false); // Wa_14011060649: VDBox0 IECP clock gate disable
  for(uint32_t i=0;i<12;++i)add(base+0x4D0+4*i,false,false); // RING_FORCE_TO_NONPRIV
  for(uint32_t i=0;i<32;++i)add(0xB020+4*i,false,false);     // GEN9_LNCFCMOCS
  static const uint32_t eu[7] {0xE458,0xE558,0xE658,0xE758,0xE45C,0xE55C,0xE65C};
@@ -4778,6 +4813,7 @@ static void g15E8OnWake() {
  if(!g15Guc70E4 || !g15HangMmio)return;
  ++g15E8[17]; g15E8[18]=*reinterpret_cast<volatile uint32_t *>(g15HangMmio+0xC000); g15E8[42]=g15E3Seen[0];
  if(auto c=g15Guc70CtbVa){g15Clf(c);__asm__ volatile("mfence":::"memory");g15E8[19]=c[0];g15E8[20]=c[1];}
+ g15PsmiOk=false; g15GucGtWaNow(g15HangMmio);
  // v4: 3 s depois (a Apple pode recarregar o GuC depois deste ponto), o g15E7Fire confere o READY; sem ele, recuperacao
  // completa (recarga nossa + re-registro)
  if(!g15E7HangPanic() && !checkKernelArgument("-wex-g15-guc70-noresync")){g15E8WakeCheck=1;g15E7Kick(XEGUCM3oWake::wakeResyncDelayMs(g15M3oOn(),g15E8[18]),0);}
@@ -4912,6 +4948,7 @@ static void g15E7Fire(thread_call_param_t,thread_call_param_t) {
  if(g15E8WakeCheck && g15HangMmio) {   // etapa 8 v4: GuC sem READY 3 s depois do despertar -> recuperacao completa
   g15E8WakeCheck=0; const uint32_t c=g15GsConfirm(*reinterpret_cast<volatile uint32_t *>(g15HangMmio+0xC000),false); g15E8[18]=c;
   if(((c>>8)&0xFF)!=0xF0){++g15E8[38];g15E7Dead=1;__atomic_or_fetch(&g15E7Want,0x10U,__ATOMIC_RELAXED);g15E7Trig=7;}
+  else{g15GucGtWaNow(g15HangMmio);}
  }
  const bool catPend=g15E7CatN!=catDone;
  bool full=g15E7Dead || g15E7Want;
@@ -5327,7 +5364,7 @@ static uint64_t g15AdsWrap(void *guc) {
  if(g15Guc70On && guc) {   // etapa 1 do GuC 70: ADS e parametros proprios (o ADS 33 da Apple fica sem uso)
   auto accel=*reinterpret_cast<uint8_t **>(static_cast<uint8_t *>(guc)+0x38);
   g15HangMmio=accel ? *reinterpret_cast<volatile uint8_t **>(accel+0x1240) : nullptr;
-  if(r&0xFF)g15Ads70Build(guc,g15HangMmio);
+  if(r&0xFF){g15GucGtWaNow(g15HangMmio);g15Ads70Build(guc,g15HangMmio);}
   g15Guc70WatchArm();
   IORegistryEntry::getRegistryRoot()->setProperty("G15GucAds70",g15Guc70Rec,sizeof(g15Guc70Rec));
   SYSLOG("igfx","G15 GuC 70 ADS: estado %u ads %08x sz %x log %08x devid %08x prm %08x %08x %08x %08x %08x %08x",
