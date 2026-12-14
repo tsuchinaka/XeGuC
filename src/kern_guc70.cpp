@@ -19,6 +19,7 @@
 #include "kern_guc70.hpp"
 #include "kern_v8h_fast.hpp"
 #include "kern_e7_recovery_policy.hpp"
+#include "kern_m3o_wake_policy.hpp"
 
 #define kextIntelTGL xegucTgl
 // Defaults (no boot-args needed). These old fork names are treated as set; each has an off switch:
@@ -695,6 +696,29 @@ static bool g15M3oLoadFw(void *igguc) {
 }
 // IGGuC::canLoadFirmware (estatico) reseta o GuC (GDRST 0x941C) e mexe no 0xC0F4/0xC0F8 do firmware da Apple; o do
 // modo 4 (IGScheduler4::canLoadFirmware) so devolve true. Aqui igual ao modo 4.
+static void (*g15M3oSchedWake)(void *) {};
+static void (*g15M3oIrqWake)(void *) {};
+static void (*g15M3oSafeWrite)(void *, unsigned long, uint32_t) {};
+static bool g15M3oSend(void *igguc,const void *msg,uint32_t flags,void *blk);
+static void g15M3oDidWake(void *igguc) {
+ if(!igguc)return;
+ if(g15M3oSchedWake)g15M3oSchedWake(igguc);
+ auto p=reinterpret_cast<uint8_t *>(igguc);
+ auto accel=*reinterpret_cast<void *const *>(p+0x10);
+ if(!XEGUCM3oWake::shouldSkipAppleLoadBinaryOnWake(g15M3oOn()))return;
+ *reinterpret_cast<uint32_t *>(p+0x5e8)=0;
+ if(accel && g15M3oSafeWrite)g15M3oSafeWrite(accel,0xC180UL,0U);
+ *reinterpret_cast<uint8_t *>(p+0x470)=0;
+ if(accel && g15M3oIrqWake) {
+  auto bridge=*reinterpret_cast<void *const *>(reinterpret_cast<const uint8_t *>(accel)+0x1248);
+  if(bridge)g15M3oIrqWake(bridge);
+ }
+ *reinterpret_cast<uint8_t *>(p+0x471)=1;
+ uint8_t msg[60] {};
+ msg[0]=3;
+ g15M3oSend(igguc,msg,0x40000U,nullptr);
+ SYSLOG("igfx","G15 modo3 oficial: systemDidWake igguc=%p accel=%p (skip Apple loadBinary)",igguc,accel);
+}
 static bool g15M3oCanLoad(void *) {++g15M3oSt[6];return true;}
 static bool g15M3oSend(void *igguc,const void *msg,uint32_t flags,void *blk) {
  (void)igguc;
@@ -4756,7 +4780,7 @@ static void g15E8OnWake() {
  if(auto c=g15Guc70CtbVa){g15Clf(c);__asm__ volatile("mfence":::"memory");g15E8[19]=c[0];g15E8[20]=c[1];}
  // v4: 3 s depois (a Apple pode recarregar o GuC depois deste ponto), o g15E7Fire confere o READY; sem ele, recuperacao
  // completa (recarga nossa + re-registro)
- if(!g15E7HangPanic() && !checkKernelArgument("-wex-g15-guc70-noresync")){g15E8WakeCheck=1;g15E7Kick(3000,0);}
+ if(!g15E7HangPanic() && !checkKernelArgument("-wex-g15-guc70-noresync")){g15E8WakeCheck=1;g15E7Kick(XEGUCM3oWake::wakeResyncDelayMs(g15M3oOn(),g15E8[18]),0);}
  IORegistryEntry::getRegistryRoot()->setProperty("G15Guc70E8",g15E8,sizeof(g15E8));IORegistryEntry::getRegistryRoot()->setProperty("G15Guc70V8",g15V8C,sizeof(g15V8C));
 }
 static mach_vm_address_t g15G70OrgWill {}, g15G70OrgWake {};
@@ -5430,7 +5454,14 @@ __attribute__((noinline)) static void g15Sched4Diag(KernelPatcher &patcher,size_
   patcher.clearError();
   g15M3oFwFn=reinterpret_cast<void (*)(void *,bool,uint32_t)>(patcher.solveSymbol<mach_vm_address_t>(index,"__ZN16IntelAccelerator13SafeForceWakeEbj",address,size));
   patcher.clearError();
+  g15M3oSchedWake=reinterpret_cast<void (*)(void *)>(patcher.solveSymbol<mach_vm_address_t>(index,"__ZN11IGScheduler13systemDidWakeEv",address,size));
+  patcher.clearError();
+  g15M3oIrqWake=reinterpret_cast<void (*)(void *)>(patcher.solveSymbol<mach_vm_address_t>(index,"__ZN17IGInterruptBridge13systemDidWakeEv",address,size));
+  patcher.clearError();
+  g15M3oSafeWrite=reinterpret_cast<void (*)(void *,unsigned long,uint32_t)>(patcher.solveSymbol<mach_vm_address_t>(index,"__ZN16IntelAccelerator19SafeWriteRegister32Emj",address,size));
+  patcher.clearError();
   KernelPatcher::RouteRequest rq[] {{"__ZN5IGGuC12loadFirmwareEv",g15M3oLoadFw},
+   {"__ZN5IGGuC13systemDidWakeEv",g15M3oDidWake},
    {"__ZN5IGGuC20sendHostToGucMessageEPK18IGHostToGucMessagejU13block_pointerFvvE",g15M3oSend},
    {"__ZN5IGGuC15canLoadFirmwareEP22IOGraphicsAccelerator2",g15M3oCanLoad},
    {"__ZN5IGGuC4pushEP17IGHardwareContextjjbb",g15M3oPush},   // etapa 2
