@@ -495,8 +495,10 @@ static uint32_t g15GucRcSt[8] {};
 static int g15PgWant=-2; static uint32_t g15PgSt[5] {};
 static int g15PgGet() {
  if(g15PgWant==-2) {
-  // TGL-U G4 (1 VCS) must not write Alder Lake's 8-VCS 0x7FFFE mask to 0xA210 by default.
-  g15PgWant=(checkKernelArgument("-xeguc-pg") && !checkKernelArgument("-xeguc-nopg"))?0x1E:-1;
+  // TGL-U G4 (1 VCS) must not write Alder Lake's 8-VCS 0x7FFFE mask to 0xA210.
+  // Linux xe on this 9A78 (2026-12-14) enables render gating: bits 0-4 =
+  // RENDER|MEDIA|SAMPLER|VCS0 HCP|VCS0 MFX (intel_rc6.c). 0x1E left render up.
+  g15PgWant=(checkKernelArgument("-xeguc-pg") && !checkKernelArgument("-xeguc-nopg"))?0x1F:-1;
  }
  return g15PgWant;
 }
@@ -2258,7 +2260,12 @@ static void g15E6RpsFire(thread_call_param_t,thread_call_param_t) {
    {   // PG_ENABLE como o Windows (teste do teto de 1200)
     const int w=g15PgGet(); const uint32_t v=r(0xA210); g15PgSt[0]=v; g15PgSt[1]=r(0xA0C4); ++g15PgSt[4];
     if(w>=0) {
-     if(w && !g15PgSt[1]) *reinterpret_cast<volatile uint32_t *>(m+0xA0C4)=0x19;
+     // intel_rc6.c writes media (0xA0C4) and render (0xA0C8) idle hysteresis
+     // to 60. 0x19 was a shorter media-only value and left render ungated.
+     if(w) {
+      if(g15PgSt[1]!=60U) *reinterpret_cast<volatile uint32_t *>(m+0xA0C4)=60U;
+      if(r(0xA0C8)!=60U) *reinterpret_cast<volatile uint32_t *>(m+0xA0C8)=60U;
+     }
      if(v!=static_cast<uint32_t>(w)) {
       static bool once=false; if(once)++g15PgSt[3]; once=true; ++g15PgSt[2];
       *reinterpret_cast<volatile uint32_t *>(m+0xA210)=static_cast<uint32_t>(w);

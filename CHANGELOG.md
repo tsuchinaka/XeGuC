@@ -5,6 +5,9 @@ each one is checked byte for byte before it is used.
 
 ## [Unreleased]
 
+### Changed (Tiger Lake-U G4, 9A78)
+- `-xeguc-pg` now persists the Linux `intel_rc6.c` G4 power-gating mask `0x1F` (`PG_ENABLE` 0xA210: render|media|sampler|VCS0 HCP|VCS0 MFX) instead of `0x1E`, which left the render domain ungated. Media (0xA0C4) and render (0xA0C8) idle hysteresis now follow Linux at 60 instead of a media-only 0x19. Verified against the live Linux `xe` capture on the HP 240 G8 (render power gating enabled, gate down at idle).
+
 ## [0.2.0-beta.2] - 2026-12-13
 
 Same reference system. Tested on scheduler 3 with the WhateverXe Graphics G15 layer (`g15` branch, compute SBA fixes):
