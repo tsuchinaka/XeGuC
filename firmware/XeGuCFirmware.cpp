@@ -6,6 +6,7 @@
 #include <libkern/c++/OSNumber.h>
 #include <libkern/c++/OSString.h>
 #include "xeguc_fw_blob.h"   // xeguc_fw_bin[], xeguc_fw_len, XEGUC_FW_SHA256
+#include "xeguc_huc_blob.h"  // xeguc_huc_bin[], xeguc_huc_len, XEGUC_HUC_SHA256
 
 class XeGuCFirmware : public IOService {
 	OSDeclareDefaultStructors(XeGuCFirmware)
@@ -36,6 +37,27 @@ bool XeGuCFirmware::start(IOService *provider) {
 	setProperty("XeGuCFirmwareSize", xeguc_fw_len, 32);
 	setProperty("XeGuCFirmwareSha256", XEGUC_FW_SHA256);
 	setProperty("XeGuCFirmwareStatus", "Ok");
+	// HuC companion blob (optional XeGuC -wex-g15-huc bring-up; same CSS sanity).
+	{
+		uint32_t type = 0, vendor = 0, ver = 0;
+		if (xeguc_huc_len >= 0x80) {
+			__builtin_memcpy(&type, xeguc_huc_bin, 4);
+			__builtin_memcpy(&vendor, xeguc_huc_bin + 0x10, 4);
+			__builtin_memcpy(&ver, xeguc_huc_bin + 0x40, 4);
+		}
+		if (type != 6 || vendor != 0x8086) {
+			setProperty("XeGuCHuCFirmwareStatus", "BadHeader");
+		} else {
+			if (auto d = OSData::withBytesNoCopy(const_cast<unsigned char *>(xeguc_huc_bin), xeguc_huc_len)) {
+				setProperty("XeGuCHuCFirmware", d);
+				d->release();
+			}
+			setProperty("XeGuCHuCFirmwareVersion", ver, 32);
+			setProperty("XeGuCHuCFirmwareSize", xeguc_huc_len, 32);
+			setProperty("XeGuCHuCFirmwareSha256", XEGUC_HUC_SHA256);
+			setProperty("XeGuCHuCFirmwareStatus", "Ok");
+		}
+	}
 	registerService();
 	return true;
 }

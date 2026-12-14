@@ -21,6 +21,7 @@
 #include "kern_e7_recovery_policy.hpp"
 #include "kern_m3o_wake_policy.hpp"
 #include "kern_gt_wa_policy.hpp"
+#include "kern_huc_policy.hpp"
 
 #define kextIntelTGL xegucTgl
 // Defaults (no boot-args needed). These old fork names are treated as set; each has an off switch:
@@ -516,6 +517,7 @@ static int g15PgInfoSysctl SYSCTL_HANDLER_ARGS {
 }
 SYSCTL_PROC(_debug,OID_AUTO,g15pg_info,CTLTYPE_STRING|CTLFLAG_RD|CTLFLAG_LOCKED,nullptr,0,g15PgInfoSysctl,"A","");
 static uint32_t g15Ct70Send(const uint32_t *a,uint32_t n,uint32_t *resp,uint32_t &us);
+static void g15HucAuthAttempt();
 static void g15SlpcFlush() {
  for(uint32_t o=0;o<0x2000/4;o+=16)g15Clf(g15SlpcVa+o);
  __asm__ volatile("mfence":::"memory");
@@ -890,6 +892,9 @@ static bool g15Ct70Up() {
   g15SlpcStart(m);
   IORegistryEntry::getRegistryRoot()->setProperty("G15Guc70Slpc",g15SlpcSt,sizeof(g15SlpcSt));
  }
+ // HuC bring-up experimental (-wex-g15-huc, desligado por padrao): DMA do
+ // tgl_huc.bin para o WOPCM + AUTHENTICATE_HUC. Falha tolerada (GuC segue sem HuC).
+ if(ok && checkKernelArgument("-wex-g15-huc")) g15HucAuthAttempt();
  return ok;
 }
 // Etapa 5: flush so das linhas do anel usadas (antes: o buffer inteiro a cada volta da espera = 320 clflush/10 us).
@@ -2950,6 +2955,97 @@ static void *g15Ads70Buf {};
 static uint8_t *g15E7AdsVa {}, *g15E7FwVa {};   // g15E7Accel: declarado junto do g15E8CatLog
 static uint32_t g15E7GoldOff {}, g15E7RegOff {}, g15E7PrivOff {}, g15E7PrivSz {};
 static uint64_t g15E7FwG {};
+// HuC bring-up (-wex-g15-huc): DMA do tgl_huc.bin (registro XeGuCHuCFirmware do
+// XeGuCFirmware.kext) para o WOPCM + AUTHENTICATE_HUC (0x4000) via CTB, espelho
+// do intel_huc_fw_upload/intel_huc_auth do i915 (dst offset 0: o HW ignora o
+// endereco de destino do HuC). O i915 sobe o HuC antes do GuC; aqui a tentativa
+// roda apos o CTB subir (g15Ct70Up) — aceitacao com o GuC rodando e o experimento.
+// Toda falha e logada e tolerada (o GuC segue sem HuC). Forcewake GT bit 14
+// (mapa-donos: 0 fb, 5 rps, 6 e7, 8, 9 init, 10 panic, 11 ct70up, 12 slpc, 13 fb2).
+// Estagios publicados em G15HucAuth: 1 sem blob, 2 CSS invalido, 3 sem accel/SMB,
+// 4 alloc, 5 forcewake, 6 DMA timeout, 7 auth H2G falhou, 8 auth sem verificacao,
+// 9 autenticado (bit 0 de GEN11_HUC_KERNEL_LOAD_INFO 0xC1DC).
+static uint32_t g15HucSt[8] {};
+static uint8_t *g15HucVa {};
+static uint64_t g15HucG {};
+static void g15HucAuthAttempt() {
+ auto m=g15HangMmio; auto accel=g15E7Accel;
+ auto &st=g15HucSt;
+ auto pub=[&](uint32_t stage){ st[0]=stage; IORegistryEntry::getRegistryRoot()->setProperty("G15HucAuth",st,sizeof(st)); };
+ if(!m || !accel){ pub(3); return; }
+ auto r=[&](uint32_t a){return *reinterpret_cast<volatile uint32_t *>(m+a);};
+ auto w=[&](uint32_t a,uint32_t v){*reinterpret_cast<volatile uint32_t *>(m+a)=v;};
+ constexpr uint32_t fwBit=1U<<14;
+ auto fwAcq=[&]()->bool{
+  w(0xA188,(fwBit<<16)|fwBit);
+  uint32_t fw=0; for(int i=0;i<1000 && !((fw=r(0x130044))&fwBit);++i)IODelay(10);
+  return (fw&fwBit)!=0;
+ };
+ auto fwRel=[&](){ w(0xA188,fwBit<<16); };
+ if(!fwAcq()){ pub(5); SYSLOG("igfx","G15 HuC: sem forcewake"); return; }
+ st[1]=r(XEGUCHuc::kHucLoadInfoReg);
+ if(XEGUCHuc::authenticated(st[1])){ fwRel(); st[6]=1; pub(9); SYSLOG("igfx","G15 HuC: ja autenticado (0xC1DC=%08x)",st[1]); return; }
+ const uint8_t *blob=nullptr; size_t blobLen=0;
+ {
+  auto match=IOService::serviceMatching("XeGuCFirmware");
+  if(match){
+   auto svc=IOService::waitForMatchingService(match, 2000ULL*1000*1000);
+   match->release();
+   if(svc){
+    if(auto o=OSDynamicCast(OSData,svc->getProperty("XeGuCHuCFirmware"))){
+     blob=static_cast<const uint8_t *>(o->getBytesNoCopy());
+     blobLen=o->getLength();
+    }
+   }
+  }
+ }
+ if(!blob || !blobLen){ fwRel(); pub(1); SYSLOG("igfx","G15 HuC: blob ausente no registro"); return; }
+ auto css=XEGUCHuc::parseCss(blob,blobLen);
+ if(!css.ok){ fwRel(); pub(2); SYSLOG("igfx","G15 HuC: CSS invalido no blob"); return; }
+ st[2]=css.dmaSize; st[3]=css.version; st[7]=static_cast<uint32_t>(blobLen);
+ if(!g15SmbWithOptions || !g15SmbVa || !g15MbGpuVa){ fwRel(); pub(3); return; }
+ const uint32_t need=css.dmaSize+0x100;
+ uint64_t ggtt=g15HucG;
+ if(!g15HucVa){
+  auto al=[](uint32_t v){return (v+0xFFFU)&~0xFFFU;};
+  auto buf=g15SmbWithOptions(*reinterpret_cast<void **>(accel+0x150),al(need),2,0);
+  if(!buf){ fwRel(); pub(4); return; }
+  auto va=reinterpret_cast<uint8_t *>(g15SmbVa(buf)); ggtt=g15MbGpuVa(buf);
+  if(!va || (ggtt&0xFFFU)){ fwRel(); pub(4); return; }
+  memcpy(va,blob,need);
+  for(uint32_t o=0;o<need;o+=64)g15Clf(va+o);
+  __asm__ volatile("mfence":::"memory");
+  g15HucVa=va; g15HucG=ggtt;
+ }
+ // DMA (mesma sequencia de registros do g15E7Load; dst 0 = ignorado pelo HW p/ HuC).
+ w(0xC310,css.dmaSize);
+ w(0xC300,static_cast<uint32_t>(ggtt));
+ w(0xC304,(static_cast<uint32_t>(ggtt>>32)&0xFFFFU)|0x80000U);
+ w(0xC308,0);
+ w(0xC30C,0x70000U);
+ __asm__ volatile("sfence":::"memory");
+ w(0xCEE8,1);
+ for(int i=0;i<1000 && (r(0xCEE8)&1);++i)IODelay(10);
+ const bool dmaDone=(r(0xCEE8)&1)==0;
+ w(0xC314,0xFFFF0011U);
+ fwRel();
+ if(!dmaDone){ pub(6); SYSLOG("igfx","G15 HuC: DMA estourou o tempo"); return; }
+ uint32_t req[2] {};
+ XEGUCHuc::buildAuthRequest(ggtt+css.rsaOffset,req);
+ uint32_t resp[4] {},us=0;
+ const uint32_t ar=g15Ct70Send(req,2,resp,us);
+ st[4]=ar;
+ if((ar>>28)!=0xFU){ pub(7); SYSLOG("igfx","G15 HuC: auth H2G falhou resp %08x",ar); return; }
+ bool ok=false; uint32_t after=0;
+ if(fwAcq()){
+  for(int i=0;i<200 && !ok;++i){ after=r(XEGUCHuc::kHucLoadInfoReg); ok=XEGUCHuc::authenticated(after); if(!ok)IODelay(1000); }
+  fwRel();
+ }
+ st[5]=after; st[6]=ok?1U:0U;
+ pub(ok?9U:8U);
+ SYSLOG("igfx","G15 HuC: %s (0xC1DC antes %08x depois %08x, auth resp %08x)",
+  ok?"AUTENTICADO":"auth sem verificacao",st[1],after,ar);
+}
 // Etapa 6 do GuC 70: lista de save/restore de MMIO por motor no ADS (i915 guc_mmio_regset_init / guc_mmio_reg_state_init).
 // O GuC le esses registradores antes de um reset de motor e os devolve depois (value fica 0, como no i915). Por motor:
 // RING_MODE (masked), HWS_PGA, IMR; lista de WAs do motor no ADL-S/RPL-S (engine_fake_wa_init: RING_CMD_CCTL; RCS:

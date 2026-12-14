@@ -4,3 +4,10 @@ tgl_guc_70.bin
   Size:    335424 bytes
   SHA-256: f5ccc49bb2e67c2d89dfe8b4f582f6cd253a15d6dc0381cfde3256d497480d90
   License: LICENSE.i915 (redistribution in binary form, without modification)
+
+tgl_huc.bin
+  Source:  linux-firmware (https://git.kernel.org/pub/scm/linux/kernel/git/firmware/linux-firmware.git), file i915/tgl_huc.bin
+  Version: HuC 7.9.3
+  Size:    589888 bytes
+  SHA-256: dbb1316bac13a76427ffa7827e52b5b9affe8a4cadd23dc22e2a54e35c53bdad
+  License: LICENSE.i915 (redistribution in binary form, without modification)
