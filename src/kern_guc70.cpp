@@ -553,8 +553,9 @@ static void g15SlpcStart(volatile uint8_t *m) {
   if(g15SlpcMinReq<0) {
    uint32_t arg=0;
    if(PE_parse_boot_argn("xeguc-slpc-min",&arg,sizeof(arg)) && arg>=s[9] && arg<=s[8]) g15SlpcMinReq=static_cast<int32_t>(arg);
-   else if(checkKernelArgument("-wex-pmg4") && s[8]>=650) g15SlpcMinReq=650;
-   else g15SlpcMinReq=static_cast<int32_t>(s[8]>=350?350:s[9]);
+   // On-demand default: let SLPC use the full RPn..RP0 range instead of a
+   // fixed 650/350 MHz floor; hardware gates to 0 MHz in RC6 and ramps on load.
+   else g15SlpcMinReq=static_cast<int32_t>(s[9]);
   }
   if(g15SlpcMaxReq<0) g15SlpcMaxReq=static_cast<int32_t>(s[8]);
   uint32_t maxMhz=static_cast<uint32_t>(g15SlpcMaxReq);
