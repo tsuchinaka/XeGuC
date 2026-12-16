@@ -7,6 +7,10 @@ each one is checked byte for byte before it is used.
 
 ### Changed (Tiger Lake-U G4, 9A78)
 - SLPC now defaults to the full hardware on-demand range RPn–RP0 (100–1250 MHz on UHD G4) instead of a fixed 650 MHz (`-wex-pmg4`) or 350 MHz floor; `xeguc-slpc-min` still overrides explicitly. Idle still gates to 0 MHz in RC6, and the active clock ramps with load.
+- SLPC initialization now also sends the parameters Linux programs in `intel_guc_slpc_enable()`: dynamic media ratio mode (24=0), compute optimized strategy (26=1), and base power profile (27=0). Responses are published in `G15Guc70SlpcOpt` / `debug.g15g70slpc_opt_info`; failures are counted without blocking SLPC start.
+
+### Added (Tiger Lake-U G4, 9A78)
+- Submission-driven SLPC boost with idle hold (Linux waitboost + hysteresis). On the idle→active submission edge XeGuC raises SLPC's minimum to the effective maximum (RP0 or the live user cap), refreshes a hold deadline on further submissions, and restores the user minimum (RPn) after `debug.g15g70gt_boost_ms` milliseconds without submissions (default 250, 0 disables, `-xeguc-noslpcboost` or boot-arg `xeguc-slpc-holdms=N`). The 20 ms timer never pins idle: RC6 still gates to 0 MHz, and no fixed active floor or profile is added. Live counters in `debug.g15g70gt_boost_info` and `G15Guc70Boost`; failed H2G calls back off for 100 ms. A policy test (`tests/test_slpc_boost.cpp`) pins bounds clamping, hold expiry, zero-disable, and attempt/backoff rules.
 - `-xeguc-pg` now persists the Linux `intel_rc6.c` G4 power-gating mask `0x1F` (`PG_ENABLE` 0xA210: render|media|sampler|VCS0 HCP|VCS0 MFX) instead of `0x1E`, which left the render domain ungated. Media (0xA0C4) and render (0xA0C8) idle hysteresis now follow Linux at 60 instead of a media-only 0x19. Verified against the live Linux `xe` capture on the HP 240 G8 (render power gating enabled, gate down at idle).
 
 ## [0.2.0-beta.2] - 2026-12-13

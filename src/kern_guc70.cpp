@@ -22,6 +22,7 @@
 #include "kern_m3o_wake_policy.hpp"
 #include "kern_gt_wa_policy.hpp"
 #include "kern_huc_policy.hpp"
+#include "kern_slpc_boost_policy.hpp"
 
 #define kextIntelTGL xegucTgl
 // Defaults (no boot-args needed). These old fork names are treated as set; each has an off switch:
@@ -464,8 +465,14 @@ static void g15TraceFreeze() {
 // SLPC_EVENT(id,argc) = id<<8 | argc: RESET(0) {ggtt, 0}, espera global_state = RUNNING (3); PARAMETER_SET(6): max unslice
 // (7) = RP0, ignore efficient freq (28) = 1, min unslice (6) = RPn (caps 0x145998, 50 MHz); QUERY_TASK_STATE(5) uma vez.
 // GEN6_PMINTRMSK 0xA168: limpa ARAT_EXPIRED_INTRMSK (bit 9), como intel_guc_pm_intrmsk_enable (-wex-g15-guc70-slpc-noarat
-// nao mexe); a cada 1 s, se o bit voltar, limpa de novo e conta. Nada periodico por H2G (MeowXE3 0107). Refeito em toda
-// subida do CTB (boot, recarga da Apple, recuperacao da etapa 7). O governador nao grava 0xA008 e o pmNotify nao e trocado.
+// nao mexe); a cada 1 s, se o bit voltar, limpa de novo e conta. Refeito em toda subida do CTB (boot, recarga da Apple,
+// recuperacao da etapa 7). O governador nao grava 0xA008 e o pmNotify nao e trocado.
+// Alem dos limites, envia os parametros que o Linux manda em intel_guc_slpc_enable(): modo de midia dinamico (24=0),
+// estrategia computacional (26=1) e perfil base (27=0); respostas em G15Guc70SlpcOpt/debug.g15g70slpc_opt_info.
+// Boost por submissao (waitboost do Linux + histerese): g15E4Submit marca a submissao e, na borda ocioso->ativo, sobe
+// o minimo do SLPC ao teto efetivo (param 6) enquanto houver submissoes; um timer de 20 ms restaura o minimo do usuario
+// depois de hold_ms sem submissoes (debug.g15g70gt_boost_ms, padrao 250; 0 desliga; -xeguc-noslpcboost). Ocioso
+// continua caindo para RPn e RC6 0 MHz. Estado em G15Guc70Boost/debug.g15g70gt_boost_info.
 // debug.g15g70slpc_info / registro G15Guc70Slpc = g15SlpcSt: 0 resets, 1 estado, 2 us ate RUNNING, 3 resp RESET,
 // 4 resp max, 5 resp ignore_eff, 6 resp min, 7 erros, 8 RP0 MHz, 9 RPn MHz, 10 task status, 11 task freq (8 bits: max
 // unslice, min unslice, max slice, min slice, x 50/3 MHz), 12 PMINTRMSK antes, 13 PMINTRMSK ultimo, 14 rearmes, 15 size lido.
@@ -529,7 +536,128 @@ static uint32_t g15SlpcEvent(uint32_t ev,uint32_t d1,uint32_t d2) {
  if((r>>28)!=0xF)++g15SlpcSt[7];
  return r;
 }
+// SLPC submission boost (Linux waitboost with a short idle hold, plus explicit Linux init params):
+// G15Guc70Boost / debug.g15g70gt_boost_ms, debug.g15g70gt_boost_info.
+// St: 0 submits stamped, 1 raise attempts, 2 raises ok, 3 drop attempts, 4 drops ok, 5 errors, 6 skips,
+// 7 active, 8 backoffs, 9 timer ticks, 10 last boost target MHz, 11 last restore min MHz, 12 last raise resp,
+// 13 last drop resp, 14 last submit ms low, 15 reserved.
+// Opt: 0 media mode resp (24=0), 1 strategies resp (26=1 compute), 2 power profile resp (27=0 base), 3 all ok,
+// 4..7 reserved.
+static uint32_t g15BoostSt[16] {};
+static uint32_t g15SlpcOptSt[8] {};
+static uint64_t g15BoostLastNs {}, g15BoostDeadlineNs {}, g15BoostRetryNs {};
+static int g15BoostActive {};
+static int g15BoostHoldMs = static_cast<int>(XEGUCSlpcBoost::kDefaultHoldMs);
+static int g15BoostCfgDone {};
+static thread_call_t g15BoostCall {};
+static int g15BoostHoldGet() {
+ if(!__atomic_load_n(&g15BoostCfgDone,__ATOMIC_ACQUIRE)) {
+  int v=XEGUCSlpcBoost::kDefaultHoldMs;
+  if(checkKernelArgument("-xeguc-noslpcboost")) v=0;
+  else {uint32_t arg=0; if(PE_parse_boot_argn("xeguc-slpc-holdms",&arg,sizeof(arg)) && arg<=XEGUCSlpcBoost::kMaxHoldMs) v=static_cast<int>(arg);}
+  __atomic_store_n(&g15BoostHoldMs,v,__ATOMIC_RELAXED);
+  __atomic_store_n(&g15BoostCfgDone,1,__ATOMIC_RELEASE);
+ }
+ return __atomic_load_n(&g15BoostHoldMs,__ATOMIC_ACQUIRE);
+}
+static bool g15SlpcReadyLocked() {
+ auto &s=g15SlpcSt;
+ return g15Slpc() && s[1]==3 && s[8] && s[9] && g15SlpcVa && g15SlpcG && !g15E7Dead;
+}
+static XEGUCSlpcBoost::Bounds g15BoostBoundsLocked() {
+ auto &s=g15SlpcSt;
+ return XEGUCSlpcBoost::resolveBounds(s[9],s[8],
+  g15SlpcMinReq>0?g15SlpcMinReq:static_cast<int32_t>(s[9]),
+  g15SlpcMaxReq>0?g15SlpcMaxReq:static_cast<int32_t>(s[8]));
+}
+static bool g15BoostDropLocked(bool force) {
+ if(!__atomic_load_n(&g15BoostActive,__ATOMIC_ACQUIRE)) return true;
+ const uint64_t now=g15E8Now();
+ const int hold=g15BoostHoldGet();
+ if(!force && hold>0 && !XEGUCSlpcBoost::holdExpired(now,__atomic_load_n(&g15BoostDeadlineNs,__ATOMIC_ACQUIRE))) return false;
+ if(!g15SlpcReadyLocked()) {
+  __atomic_store_n(&g15BoostActive,0,__ATOMIC_RELEASE); g15BoostSt[7]=0; ++g15BoostSt[6];
+  return false;
+ }
+ if(now<__atomic_load_n(&g15BoostRetryNs,__ATOMIC_ACQUIRE)) return false;
+ const auto b=g15BoostBoundsLocked();
+ ++g15BoostSt[3];
+ const uint32_t r=g15SlpcEvent(6,6,b.minMhz);
+ g15BoostSt[13]=r; g15BoostSt[11]=b.minMhz;
+ if((r>>28)==0xF) {
+  __atomic_store_n(&g15BoostActive,0,__ATOMIC_RELEASE); g15BoostSt[7]=0; ++g15BoostSt[4];
+  __atomic_store_n(&g15BoostRetryNs,0ULL,__ATOMIC_RELEASE);
+  return true;
+ }
+ ++g15BoostSt[5]; ++g15BoostSt[8];
+ __atomic_store_n(&g15BoostRetryNs,XEGUCSlpcBoost::retryAt(now),__ATOMIC_RELEASE);
+ return false;
+}
+static void g15BoostSubmitLocked() {
+ if(!g15Slpc()) return;
+ const uint64_t now=g15E8Now();
+ const int hold=g15BoostHoldGet();
+ ++g15BoostSt[0];
+ g15BoostSt[14]=static_cast<uint32_t>(now/1000000ULL);
+ __atomic_store_n(&g15BoostLastNs,now,__ATOMIC_RELEASE);
+ __atomic_store_n(&g15BoostDeadlineNs,XEGUCSlpcBoost::deadlineNs(now,static_cast<uint32_t>(hold)),__ATOMIC_RELEASE);
+ if(hold<=0 || __atomic_load_n(&g15BoostActive,__ATOMIC_ACQUIRE)) return;
+ if(!g15BoostCall){++g15BoostSt[6];return;}   // no timer means no safe idle restore; never pin
+ auto &s=g15SlpcSt;
+ const bool running=g15Slpc() && s[1]==3 && s[8] && s[9] && g15SlpcVa && g15SlpcG;
+ if(!XEGUCSlpcBoost::canAttempt(static_cast<uint32_t>(hold),running,g15E7Dead,now,
+     __atomic_load_n(&g15BoostRetryNs,__ATOMIC_ACQUIRE))) {++g15BoostSt[6];return;}
+ const auto b=g15BoostBoundsLocked();
+ if(b.boostMhz<=b.minMhz) {++g15BoostSt[6];return;}
+ ++g15BoostSt[1];
+ const uint32_t r=g15SlpcEvent(6,6,b.boostMhz);
+ g15BoostSt[12]=r; g15BoostSt[10]=b.boostMhz;
+ if((r>>28)==0xF) {
+  __atomic_store_n(&g15BoostActive,1,__ATOMIC_RELEASE); g15BoostSt[7]=1; ++g15BoostSt[2];
+  __atomic_store_n(&g15BoostRetryNs,0ULL,__ATOMIC_RELEASE);
+ } else {
+  ++g15BoostSt[5]; ++g15BoostSt[8];
+  __atomic_store_n(&g15BoostRetryNs,XEGUCSlpcBoost::retryAt(now),__ATOMIC_RELEASE);
+ }
+}
+static void g15BoostFire(thread_call_param_t,thread_call_param_t) {
+ if(g15Slpc()) {
+  ++g15BoostSt[9];
+  if(__atomic_load_n(&g15BoostActive,__ATOMIC_ACQUIRE) && g15E4Lock) {
+   const int hold=g15BoostHoldGet();
+   const uint64_t now=g15E8Now();
+   if(hold<=0 || XEGUCSlpcBoost::holdExpired(now,__atomic_load_n(&g15BoostDeadlineNs,__ATOMIC_ACQUIRE))) {
+    IOLockLock(g15E4Lock);
+    if(__atomic_load_n(&g15BoostActive,__ATOMIC_ACQUIRE)) {
+     const int h2=g15BoostHoldGet();
+     const uint64_t n2=g15E8Now();
+     if(h2<=0 || XEGUCSlpcBoost::holdExpired(n2,__atomic_load_n(&g15BoostDeadlineNs,__ATOMIC_ACQUIRE)))
+      g15BoostDropLocked(h2<=0);
+    }
+    IOLockUnlock(g15E4Lock);
+   }
+  }
+ }
+ if(g15BoostCall) {
+  uint64_t dl; clock_interval_to_deadline(XEGUCSlpcBoost::kTimerMs,kMillisecondScale,&dl);
+  thread_call_enter_delayed(g15BoostCall,dl);
+ }
+}
+static void g15BoostStart() {
+ (void)g15BoostHoldGet();
+ if(g15BoostCall) return;
+ g15BoostCall=thread_call_allocate(g15BoostFire,nullptr);
+ if(g15BoostCall) {uint64_t dl; clock_interval_to_deadline(XEGUCSlpcBoost::kTimerMs,kMillisecondScale,&dl); thread_call_enter_delayed(g15BoostCall,dl);}
+}
+static void g15BoostOnSlpcReset() {
+ __atomic_store_n(&g15BoostActive,0,__ATOMIC_RELEASE);
+ __atomic_store_n(&g15BoostLastNs,0ULL,__ATOMIC_RELEASE);
+ __atomic_store_n(&g15BoostDeadlineNs,0ULL,__ATOMIC_RELEASE);
+ __atomic_store_n(&g15BoostRetryNs,0ULL,__ATOMIC_RELEASE);
+ g15BoostSt[7]=0;
+}
 static void g15SlpcStart(volatile uint8_t *m) {
+ g15BoostOnSlpcReset();
  auto p=g15SlpcVa; auto &s=g15SlpcSt;
  if(!p || !g15SlpcG || !m){++s[7];return;}
  auto r=[&](uint32_t o){return *reinterpret_cast<volatile uint32_t *>(m+o);};
@@ -570,6 +698,12 @@ static void g15SlpcStart(volatile uint8_t *m) {
   s[5]=g15SlpcEvent(6,28,1);                                           // IGNORE_EFFICIENT_FREQUENCY
   s[6]=g15SlpcEvent(6,6,minMhz);                                       // GLOBAL_MIN_GT_UNSLICE_FREQ_MHZ
  } else ++s[7];
+ g15SlpcOptSt[0]=g15SlpcEvent(6,24,0);                                  // MEDIA_FF_RATIO_MODE dynamic
+ g15SlpcOptSt[1]=g15SlpcEvent(6,26,1);                                  // STRATEGIES compute
+ g15SlpcOptSt[2]=g15SlpcEvent(6,27,0);                                  // POWER_PROFILE base
+ g15SlpcOptSt[3]=((g15SlpcOptSt[0]>>28)==0xF && (g15SlpcOptSt[1]>>28)==0xF && (g15SlpcOptSt[2]>>28)==0xF)?1U:0U;
+ if(!g15SlpcOptSt[3])++s[7];
+ IORegistryEntry::getRegistryRoot()->setProperty("G15Guc70SlpcOpt",g15SlpcOptSt,sizeof(g15SlpcOptSt));
  if((g15SlpcEvent(5,g15SlpcG,0)>>28)==0xF) {                          // QUERY_TASK_STATE (uma vez)
   g15SlpcFlush(); s[10]=p[32]; s[11]=p[33];
  }
@@ -592,6 +726,7 @@ static void g15SlpcStart(volatile uint8_t *m) {
   g[1]=g15Ct70Send(a,2,resp,us);
   if((g[1]>>28)!=0xF)++s[7];
  }
+ g15BoostStart();
 }
 static int g15SlpcSysctl SYSCTL_HANDLER_ARGS {
  (void)arg1;(void)arg2;
@@ -608,6 +743,45 @@ static int g15SlpcSysctl SYSCTL_HANDLER_ARGS {
  return sysctl_handle_string(oidp,t,0,req);
 }
 SYSCTL_PROC(_debug,OID_AUTO,g15g70slpc_info,CTLTYPE_STRING|CTLFLAG_RD|CTLFLAG_LOCKED,nullptr,0,g15SlpcSysctl,"A","");
+static int g15BoostMsSysctl SYSCTL_HANDLER_ARGS {
+ (void)arg1;(void)arg2;
+ int v=g15BoostHoldGet(); int err=sysctl_handle_int(oidp,&v,0,req);
+ if(err || !req->newptr) return err;
+ if(v<0 || v>static_cast<int>(XEGUCSlpcBoost::kMaxHoldMs)) return EINVAL;
+ __atomic_store_n(&g15BoostHoldMs,v,__ATOMIC_RELEASE);
+ if(g15E4Lock) {
+  IOLockLock(g15E4Lock);
+  if(v==0) g15BoostDropLocked(true);
+  else if(__atomic_load_n(&g15BoostActive,__ATOMIC_ACQUIRE)) {
+   const uint64_t last=__atomic_load_n(&g15BoostLastNs,__ATOMIC_ACQUIRE);
+   if(last) __atomic_store_n(&g15BoostDeadlineNs,XEGUCSlpcBoost::deadlineNs(last,static_cast<uint32_t>(v)),__ATOMIC_RELEASE);
+  }
+  IOLockUnlock(g15E4Lock);
+ }
+ return 0;
+}
+SYSCTL_PROC(_debug,OID_AUTO,g15g70gt_boost_ms,CTLTYPE_INT|CTLFLAG_RW|CTLFLAG_LOCKED,nullptr,0,g15BoostMsSysctl,"I","");
+static int g15BoostInfoSysctl SYSCTL_HANDLER_ARGS {
+ (void)arg1;(void)arg2;
+ const uint64_t last=__atomic_load_n(&g15BoostLastNs,__ATOMIC_ACQUIRE);
+ const uint64_t now=g15E8Now();
+ const uint64_t age=(last && now>=last)?(now-last)/1000000ULL:0;
+ const int hold=g15BoostHoldGet();
+ char t[512];
+ snprintf(t,sizeof(t),"on %d | hold_ms %u active %u | submits %u raises %u/%u drops %u/%u errors %u skips %u backoffs %u ticks %u | last_submit_age_ms %llu boost_mhz %u restore_mhz %u | last_resp raise %08x drop %08x",
+  hold>0?1:0,static_cast<uint32_t>(hold),__atomic_load_n(&g15BoostActive,__ATOMIC_ACQUIRE)?1U:0U,
+  g15BoostSt[0],g15BoostSt[2],g15BoostSt[1],g15BoostSt[4],g15BoostSt[3],g15BoostSt[5],g15BoostSt[6],g15BoostSt[8],g15BoostSt[9],
+  age,g15BoostSt[10],g15BoostSt[11],g15BoostSt[12],g15BoostSt[13]);
+ return sysctl_handle_string(oidp,t,0,req);
+}
+SYSCTL_PROC(_debug,OID_AUTO,g15g70gt_boost_info,CTLTYPE_STRING|CTLFLAG_RD|CTLFLAG_LOCKED,nullptr,0,g15BoostInfoSysctl,"A","");
+static int g15SlpcOptInfoSysctl SYSCTL_HANDLER_ARGS {
+ (void)arg1;(void)arg2; char t[192];
+ snprintf(t,sizeof(t),"media %08x strategies %08x profile %08x ok %u",
+  g15SlpcOptSt[0],g15SlpcOptSt[1],g15SlpcOptSt[2],g15SlpcOptSt[3]);
+ return sysctl_handle_string(oidp,t,0,req);
+}
+SYSCTL_PROC(_debug,OID_AUTO,g15g70slpc_opt_info,CTLTYPE_STRING|CTLFLAG_RD|CTLFLAG_LOCKED,nullptr,0,g15SlpcOptInfoSysctl,"A","");
 static int g15SlpcApplyLimits(int32_t reqMin,int32_t reqMax) {
  auto &s=g15SlpcSt;
  if(!g15Slpc() || s[1]!=3 || !s[8] || !s[9] || !g15SlpcVa || !g15SlpcG) return ENODEV;
@@ -620,11 +794,13 @@ static int g15SlpcApplyLimits(int32_t reqMin,int32_t reqMax) {
  if(minMhz>maxMhz) minMhz=maxMhz;
  IOLockLock(g15E4Lock);
  if(g15E7Dead){IOLockUnlock(g15E4Lock);return EBUSY;}
+ const bool boosted=__atomic_load_n(&g15BoostActive,__ATOMIC_ACQUIRE)!=0;
  s[4]=g15SlpcEvent(6,7,maxMhz);
- s[6]=g15SlpcEvent(6,6,minMhz);
+ s[6]=g15SlpcEvent(6,6,boosted?maxMhz:minMhz);
  if((g15SlpcEvent(5,g15SlpcG,0)>>28)==0xF){g15SlpcFlush();s[10]=g15SlpcVa[32];s[11]=g15SlpcVa[33];}
  g15SlpcMinReq=static_cast<int32_t>(minMhz);
  g15SlpcMaxReq=static_cast<int32_t>(maxMhz);
+ if(boosted)g15BoostSt[10]=maxMhz;
  IOLockUnlock(g15E4Lock);
  return ((s[4]>>28)==0xF && (s[6]>>28)==0xF)?0:EIO;
 }
@@ -1973,6 +2149,7 @@ static uint64_t g15E4Submit(void *,uint32_t uk,const uint32_t *desc,uint32_t cs,
  if(!lrc || (reinterpret_cast<uint64_t>(lrc)>>47)!=0x1FFFF || lsz<0x2000 || (reinterpret_cast<uint64_t>(lrc)&0xFFF))
   g15E4Panic("LRC sem endereco CPU",d0,static_cast<uint32_t>(reinterpret_cast<uint64_t>(buf)),static_cast<uint32_t>(lsz));
  IOLockLock(g15E4Lock);
+ g15BoostSubmitLocked();
  auto &s=g15E4St; ++s[0]; ++g15E3Seen[2];
  if(!g15PsmiOk || !(s[0]&0xFFF))g15PsmiApply(g15PsmiOk);   // v8h17
  s[9]=d0; s[10]=tail; s[11]=cs; s[19]|=1U<<gc; s[20]=uk; ++g15E8Cls[gc&3];
@@ -2365,7 +2542,9 @@ static bool g15E4Tick() {
  g15E7HtFixOn();
  IORegistryEntry::getRegistryRoot()->setProperty("G15Guc70E7HtFix",g15E7HtFixSt,sizeof(g15E7HtFixSt));
  IORegistryEntry::getRegistryRoot()->setProperty("G15Guc70Rps",g15E6Rps,sizeof(g15E6Rps));
- if(g15Slpc())IORegistryEntry::getRegistryRoot()->setProperty("G15Guc70Slpc",g15SlpcSt,sizeof(g15SlpcSt));
+ if(g15Slpc()){IORegistryEntry::getRegistryRoot()->setProperty("G15Guc70Slpc",g15SlpcSt,sizeof(g15SlpcSt));
+  IORegistryEntry::getRegistryRoot()->setProperty("G15Guc70SlpcOpt",g15SlpcOptSt,sizeof(g15SlpcOptSt));
+  IORegistryEntry::getRegistryRoot()->setProperty("G15Guc70Boost",g15BoostSt,sizeof(g15BoostSt));}
  IORegistryEntry::getRegistryRoot()->setProperty("G15Guc70Cls",g15E8Cls,sizeof(g15E8Cls));
  IORegistryEntry::getRegistryRoot()->setProperty("G15Guc70Cat",g15E8CatLog,sizeof(g15E8CatLog));
  IORegistryEntry::getRegistryRoot()->setProperty("G15Guc70CatPp",g15E8CatPp,sizeof(g15E8CatPp));
@@ -5790,7 +5969,9 @@ void xegucRegSysctls() {
 	sysctl_register_oid(&sysctl__debug_g15ocmbox); sysctl_register_oid(&sysctl__debug_g15ocmbox_info);
 	sysctl_register_oid(&sysctl__debug_g15msr_info); sysctl_register_oid(&sysctl__debug_g15pg); sysctl_register_oid(&sysctl__debug_g15pg_info);
 	sysctl_register_oid(&sysctl__debug_g15g70slpc_info); sysctl_register_oid(&sysctl__debug_g15g70slpc_min_mhz);
-	sysctl_register_oid(&sysctl__debug_g15g70slpc_max_mhz); sysctl_register_oid(&sysctl__debug_g15g70gt_act_mhz);
+	sysctl_register_oid(&sysctl__debug_g15g70slpc_max_mhz); sysctl_register_oid(&sysctl__debug_g15g70slpc_opt_info);
+	sysctl_register_oid(&sysctl__debug_g15g70gt_boost_ms); sysctl_register_oid(&sysctl__debug_g15g70gt_boost_info);
+	sysctl_register_oid(&sysctl__debug_g15g70gt_act_mhz);
 	sysctl_register_oid(&sysctl__debug_g15g70synsw);
 	sysctl_register_oid(&sysctl__debug_g15g70synsw_info); sysctl_register_oid(&sysctl__debug_g15g70arb_info);
 	sysctl_register_oid(&sysctl__debug_g15g70inh_info); sysctl_register_oid(&sysctl__debug_g15g70sba_info);
